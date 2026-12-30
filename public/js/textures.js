@@ -638,3 +638,54 @@ export function makeDoilyTexture() {
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
   return t;
 }
+
+// ---------------------------------------------------------------------------
+// Circular brushed stainless steel roughness map (for the digital scale pan)
+// ---------------------------------------------------------------------------
+export function makeCircularBrushedMetalRoughness() {
+  const S = 512, c = canvas(S, S), g = c.getContext('2d');
+  const rnd = mulberry32(hashStr('scale-pan-circular-v1'));
+  g.fillStyle = '#585858'; g.fillRect(0, 0, S, S);
+  const cx = S / 2, cy = S / 2;
+  for (let i = 0; i < 2600; i++) {
+    const r = 4 + rnd() * (S * 0.7);
+    const a0 = rnd() * Math.PI * 2;
+    const a1 = a0 + 0.08 + rnd() * 0.5;
+    const light = rnd() < 0.5;
+    g.strokeStyle = light
+      ? `rgba(215,215,215,${0.05 + rnd() * 0.16})`
+      : `rgba(28,28,28,${0.05 + rnd() * 0.15})`;
+    g.lineWidth = 0.4 + rnd() * 1.2;
+    g.beginPath(); g.arc(cx, cy, r, a0, a1); g.stroke();
+  }
+  // gentle radial highlight bands
+  const grd = g.createRadialGradient(cx, cy, S * 0.06, cx, cy, S * 0.7);
+  grd.addColorStop(0, 'rgba(255,255,255,0.16)');
+  grd.addColorStop(0.55, 'rgba(255,255,255,0.0)');
+  grd.addColorStop(1, 'rgba(0,0,0,0.12)');
+  g.fillStyle = grd; g.fillRect(0, 0, S, S);
+  const t = toTex(c, { srgb: false, aniso: 8 });
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
+// ---------------------------------------------------------------------------
+// Crisp dashed cutting-guide texture (white dashes on transparent, tiled along the line)
+// ---------------------------------------------------------------------------
+export function makeGuideDashTexture() {
+  const W = 128, H = 16, c = canvas(W, H), g = c.getContext('2d');
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = 'rgba(255,255,255,1)';
+  const r = H * 0.42;
+  // one rounded dash per tile
+  g.beginPath();
+  g.moveTo(10 + r, 3); g.lineTo(86 - r, 3);
+  g.quadraticCurveTo(86, 3, 86, 3 + r); g.lineTo(86, H - 3 - r);
+  g.quadraticCurveTo(86, H - 3, 86 - r, H - 3); g.lineTo(10 + r, H - 3);
+  g.quadraticCurveTo(10, H - 3, 10, H - 3 - r); g.lineTo(10, 3 + r);
+  g.quadraticCurveTo(10, 3, 10 + r, 3);
+  g.closePath(); g.fill();
+  const t = toTex(c, { srgb: true, aniso: 4 });
+  t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}

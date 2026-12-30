@@ -1,11 +1,14 @@
-// Playwright E2E + visual capture for cake-slice-3d v1.1.0.
-// Verifies the three real-play fixes across TWO full consecutive cakes:
-//   1. slow weighted slicing stroke (no instant snap) + overlapping cut guard
-//   2. no automatic "다 담았어요" popup — only the dedicated button finishes plating
-//   3. zero leftover pieces / crumbs / holders when the next cake is built
-//   4. zero console / page errors throughout
-// Headless Chromium (SwiftShader WebGL). Mobile (390×844) and desktop (1440×900) run in
-// separate browser processes because SwiftShader only keeps one heavy WebGL context per process.
+// Playwright E2E + visual capture for cake-slice-3d v1.2.0.
+// Mobile (390×844) + desktop (1440×900) in separate browser processes (SwiftShader WebGL).
+// Verifies:
+//   • random mission target n (2..8) per fresh cake, kept on retry
+//   • viewpoint presets (비스듬히/위에서/옆에서/자유 회전) with eased transitions in both stages
+//   • 1:1 free-angle aiming from outside the cake (diameter) — guide line, rim dots, blade yaw
+//   • accurate slicing from the 위에서 top-down view
+//   • knife swipe knock: fast swipe topples a cut slice, weights unchanged
+//   • 3D digital scale LCD live grams, landing chip, NO auto popup
+//   • explicit 「다 올렸어요」 → accuracy result sheet (%, per-piece gram bars vs ideal weight)
+//   • 다시 자르기 keeps target n, 다음 케이크 rolls a fresh n, zero leftovers, zero console errors
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -43,263 +46,277 @@ async function openBrowser(viewport, mobile) {
   page.on('console', (m) => { if (m.type() === 'error') { errors.push(m.text()); console.log('CONSOLE.ERR', m.text().slice(0, 200)); } });
   return { browser, page };
 }
-async function dragWorld(page, ax, az, bx, bz, steps = 14) {
-  const y = await page.evaluate(() => window.__CAKE__.api.cakeTop());
-  const p1 = await page.evaluate(([x, y, z]) => window.__CAKE__.api.worldToScreen(x, y, z), [ax, y, az]);
-  const p2 = await page.evaluate(([x, y, z]) => window.__CAKE__.api.worldToScreen(x, y, z), [bx, y, bz]);
-  await page.mouse.move(p1.x, p1.y); await sleep(70);
+async function waitViewSettled(page) {
+  await page.waitForFunction(() => !window.__CAKE__.api.getView().tweening, null, { timeout: 30000 });
+  await sleep(150);
+}
+async function setViewClick(page, sel) { await page.click(sel); await waitViewSettled(page); }
+async function w2s(page, x, y, z) { return page.evaluate(([x, y, z]) => window.__CAKE__.api.worldToScreen(x, y, z), [x, y, z]); }
+async function dragScreen(page, x1, y1, x2, y2, { steps = 14, stepMs = 12, hold = false, mid } = {}) {
+  await page.mouse.move(x1, y1); await sleep(60);
   await page.mouse.down();
-  for (let i = 1; i <= steps; i++) { await page.mouse.move(p1.x + (p2.x - p1.x) * i / steps, p1.y + (p2.y - p1.y) * i / steps); await sleep(10); }
-  await page.mouse.up();
+  for (let i = 1; i <= steps; i++) {
+    await page.mouse.move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+    await sleep(stepMs);
+    if (mid && i === Math.ceil(steps / 2)) await mid();
+  }
+  if (!hold) await page.mouse.up();
 }
 async function waitCutDone(page) {
   await page.waitForFunction(() => window.__CAKE__.api.getCut() === null, null, { timeout: 30000 });
-  await sleep(120);
+  await sleep(150);
 }
-async function cutAndWait(page, ax, az, bx, bz) {
-  await dragWorld(page, ax, az, bx, bz);
+async function cutWorldDrag(page, ax, az, bx, bz, opts = {}) {
+  const y = await page.evaluate(() => window.__CAKE__.api.cakeTop());
+  const a = await w2s(page, ax, y, az), b = await w2s(page, bx, y, bz);
+  await dragScreen(page, a.x, a.y, b.x, b.y, opts);
   await waitCutDone(page);
-}
-async function waitAllRest(page, timeout = 120000) {
-  await page.waitForFunction(() => {
-    const bs = window.__CAKE__.api.getBodies();
-    return bs.length === 0 || bs.every((b) => b.resting && !b.held);
-  }, null, { timeout });
-}
-async function dropAllPieces(page) {
-  const doneIds = new Set(); let step = 0;
-  for (let iter = 0; iter < 60; iter++) {
-    const cur = await page.evaluate(() => window.__CAKE__.api.getBodies());
-    const target = cur.find((b) => !doneIds.has(b.id) && !b.held && b.holder);
-    if (!target) break;
-    doneIds.add(target.id);
-    const s = await page.evaluate(([x, z]) => window.__CAKE__.api.worldToScreen(x, 0.32, z), [target.x, target.z]);
-    if (step % 3 === 0) {
-      const c = await page.evaluate(() => window.__CAKE__.api.worldToScreen(0, 1.35, 0));
-      await page.mouse.move(s.x, s.y); await sleep(50);
-      await page.mouse.down();
-      for (let k = 1; k <= 10; k++) { await page.mouse.move(s.x + (c.x - s.x) * k / 10, s.y + (c.y - s.y) * k / 10); await sleep(20); }
-      await sleep(110);
-      await page.mouse.up();
-    } else {
-      await page.mouse.click(s.x, s.y);
-    }
-    step++;
-    await sleep(520);
-  }
-  return step;
-}
-async function installSummaryObserver(page) {
-  await page.evaluate(() => {
-    window.__summaryShows = 0;
-    const el = document.getElementById('summarySheet');
-    new MutationObserver(() => { if (el.classList.contains('show')) window.__summaryShows++; })
-      .observe(el, { attributes: true, attributeFilter: ['class'] });
-  });
 }
 const cleanStage = (info) => info.holders === 0 && info.holdersInScene === 0 && info.sceneChildren === info.baselineChildren &&
   info.crumbs === 0 && info.bodies === 0 && info.simBodies === 0 && info.pieces === 1 && info.pieceGroupsOnRoot === 1;
 
-console.log('\n[E2E] mobile 390×844 — two full consecutive cakes');
+console.log('\n[E2E] mobile 390×844 — v1.2.0 equal-share scale mission');
 {
   const { browser, page } = await openBrowser({ width: 390, height: 844 }, true);
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__CAKE_READY__ === true, null, { timeout: 90000 });
   await sleep(2600);
-  await installSummaryObserver(page);
+  await page.evaluate(() => {
+    window.__summaryShows = 0;
+    const el = document.getElementById('summarySheet');
+    new MutationObserver(() => { if (el.classList.contains('show')) window.__summaryShows++; }).observe(el, { attributes: true, attributeFilter: ['class'] });
+    window.__chipShows = 0;
+    const chip = document.getElementById('landChip');
+    new MutationObserver(() => { if (chip.classList.contains('show')) window.__chipShows++; }).observe(chip, { attributes: true, attributeFilter: ['class'] });
+  });
 
   check('page loads & exposes 50 cake ids', (await page.evaluate(() => window.__CAKE__.api.cakeIds().length)) === 50);
-  check('initial cake is 딸기 생크림 #01 & 완성 button disabled', (await page.evaluate(() => document.getElementById('cakeName').textContent)) === '딸기 생크림' && await page.evaluate(() => document.getElementById('btnDone').disabled));
-  check('dedicated 다 담았어요 button is hidden during slicing', await page.evaluate(() => document.getElementById('btnFinish').hidden));
-  check('top bar has inline SVG icon buttons (rotate, mute)', await page.evaluate(() => document.querySelectorAll('#btnRotate svg, #btnMute svg').length === 3));
+  const m0 = await page.evaluate(() => window.__CAKE__.api.getMission());
+  check('mission bar shows 목표 N등분 + 현재 1 / N조각 with random N in 2..8',
+    /^목표 [2-8]등분$/.test(m0.labelTarget) && m0.labelCount === `현재 1 / ${m0.targetN}조각` && m0.targetN >= 2 && m0.targetN <= 8, JSON.stringify(m0));
+  check('viewpoint bar has 비스듬히/위에서/옆에서/자유 회전 (inline SVG, no emoji)',
+    (await page.evaluate(() => [...document.querySelectorAll('.view-pill')].map((b) => b.textContent.trim()).join('|'))) === '비스듬히|위에서|옆에서|자유 회전' &&
+    (await page.evaluate(() => document.querySelectorAll('.view-pill svg').length)) === 4);
+  check('no manual n picker in the UI (random mission)', (await page.evaluate(() => !document.getElementById('targetPicker'))));
   await page.screenshot({ path: `${OUT}/cake-slice-3d-hero.png` });
 
-  // mute toggle
-  await page.click('#btnMute');
-  check('mute toggle swaps the icon', await page.evaluate(() => document.getElementById('icoSoundOff').style.display !== 'none'));
-  await page.click('#btnMute');
-  // rotate toggle on/off
-  await page.click('#btnRotate');
-  check('rotate mode toggles active class', await page.evaluate(() => document.getElementById('btnRotate').classList.contains('active')));
-  await page.click('#btnRotate');
-  await sleep(200);
+  // ---------------- viewpoint: 위에서 (top-down) — capture topview screenshot
+  await setViewClick(page, '#viewTop');
+  const vTop = await page.evaluate(() => window.__CAKE__.api.getView());
+  check('위에서 preset: overhead camera (elevation ≥ 80°)', vTop.view === 'top' && vTop.elevationDeg >= 80, JSON.stringify({ el: vTop.elevationDeg }));
+  check('center dot on the cake is visible while slicing', await page.evaluate(() => window.__CAKE__.api.getAim().centerDotVisible));
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.2-topview.png` });
 
-  // catalog drawer on mobile: 50 items
-  await page.click('#btnCatalog'); await sleep(500);
-  check('catalog drawer lists all 50 cakes', (await page.evaluate(() => document.querySelectorAll('#catalogGrid .cat-item').length)) === 50);
-  await page.click('#btnCloseCatalog'); await sleep(400);
-
-  // ---------------- Cake #1: first cut — slow weighted stroke
+  // ---------------- aim check + slow cut from the top-down view
   const topY = await page.evaluate(() => window.__CAKE__.api.cakeTop());
-  await page.evaluate(() => window.__CAKE__.api.setCutTimeScale(0.25)); // stretch the stroke so we can inspect & shoot mid-cut
-  const tCutStart = Date.now();
-  await dragWorld(page, -1.15, -0.28, 1.15, 0.32);
-  const cutStarted = await page.waitForFunction(() => { const c = window.__CAKE__.api.getCut(); return c && c.phase === 'draw' && c.progress >= 0.30; }, null, { timeout: 8000 }).then(() => true).catch(() => false);
-  check('lifting the finger starts a cut stroke instead of splitting instantly', cutStarted);
-  const mid = await page.evaluate(() => { const c = window.__CAKE__.api.getCut(); const p = window.__CAKE__.api.getPieces(); return { cut: c, pieces: p.length, top: window.__CAKE__.api.cakeTop() }; });
-  check('mid-stroke: blade is pressing into the cake top (below top, above board)', mid.cut && mid.cut.pose.y < mid.top - 0.02 && mid.cut.pose.y > 0.2, mid.cut ? `poseY=${mid.cut.pose.y.toFixed(3)} top=${mid.top.toFixed(3)}` : 'no cut');
-  check('mid-stroke: knife mesh follows the stroke pose', Math.abs(mid.cut.knifeY - mid.cut.pose.y) < 0.02, mid.cut ? `knifeY=${mid.cut.knifeY.toFixed(3)}` : '');
-  check('mid-stroke: halves are parting gradually (0 < gap < 1)', mid.cut && mid.cut.gap > 0 && mid.cut.gap < 0.999, mid.cut ? 'gap=' + mid.cut.gap.toFixed(3) : '');
-  check('mid-stroke: 완성 button stays disabled until the stroke finishes', await page.evaluate(() => document.getElementById('btnDone').disabled));
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.1-cutting.png` });
-
-  // overlapping cut during the stroke is ignored (no geometry glitch)
-  await dragWorld(page, -0.4, -1.0, 0.4, 1.0, 6);
-  await sleep(150);
-  const during = await page.evaluate(() => ({ cut: window.__CAKE__.api.getCut(), pieces: window.__CAKE__.api.getPieces().length }));
-  check('overlapping drag mid-stroke is ignored (still one stroke, still 2 halves)', during.cut !== null && during.pieces === 2, `pieces=${during.pieces}`);
-
-  // let the stroke finish in real time
-  await page.evaluate(() => window.__CAKE__.api.setCutTimeScale(1));
+  const a0 = await w2s(page, -1.75, topY, 0), b0 = await w2s(page, 1.75, topY, 0);
+  let midAim = null, midKnifeYawAtHalf = null;
+  await dragScreen(page, a0.x, a0.y, b0.x, b0.y, { steps: 16, hold: true, mid: async () => { midAim = await page.evaluate(() => window.__CAKE__.api.getAim()); } });
+  await sleep(80);
+  const aimEnd = await page.evaluate(() => window.__CAKE__.api.getAim());
+  check('drag from outside the cake starts a centre-diameter aim (1:1 horizontal)', aimEnd.active && aimEnd.mode === 'diameter' && Math.abs(aimEnd.uz) < 0.08 && aimEnd.ux > 0.99, JSON.stringify(aimEnd));
+  check('aim guide line + rim entry/exit dots visible across the full cake', aimEnd.guideVisible && aimEnd.entry && aimEnd.exit && aimEnd.chordLen > 1.7, 'len=' + aimEnd.chordLen);
+  check('blade yaw follows the aim line immediately (no smoothing lag)', Math.abs(aimEnd.knifeYaw - Math.atan2(-aimEnd.uz, aimEnd.ux)) < 1e-6, 'knife=' + aimEnd.knifeYaw + ' aim=' + Math.atan2(-aimEnd.uz, aimEnd.ux));
+  check('mid-drag aim already active', !!(midAim && midAim.active));
+  await page.mouse.up();
   await waitCutDone(page);
-  const strokeReal = Date.now() - tCutStart;
-  check('stroke completes and unlocks 완성 button', !(await page.evaluate(() => document.getElementById('btnDone').disabled)));
-  const afterFirst = await page.evaluate(() => window.__CAKE__.api.getPieces());
-  check('first cut yields exactly 2 pieces', afterFirst.length === 2, 'pieces=' + afterFirst.length);
-  const durs = await page.evaluate(() => window.__CAKE__.api.getCut());
-  check('cut stroke is not active after completion', durs === null);
+  check('top-down drag cuts the cake into 2 pieces', (await page.evaluate(() => window.__CAKE__.api.getPieces().length)) === 2);
+  check('mission counter updates live (현재 2 / N조각)', (await page.evaluate(() => window.__CAKE__.api.getMission())).labelCount.startsWith('현재 2 / '));
 
-  // remaining crooked irregular cuts
-  await cutAndWait(page, -0.35, -1.15, 0.45, 1.15);
-  await cutAndWait(page, -1.1, 0.5, 1.1, -0.55);
-  await cutAndWait(page, 0.6, -1.12, 0.15, 1.1);
-  await sleep(900);
-  const pieces = await page.evaluate(() => window.__CAKE__.api.getPieces());
-  check('irregular drag cuts split cake into ≥8 irregular pieces', pieces.length >= 8, 'pieces=' + pieces.length);
-  const areas = pieces.map((p) => p.area);
-  const asym = Math.max(...areas) / Math.min(...areas);
-  check('crooked cuts produce asymmetric / varied pieces', asym > 5, 'max/min area=' + asym.toFixed(1));
-  check('pieces keep attached decorations', pieces.reduce((s, p) => s + p.decor, 0) >= 10);
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-sliced.png` });
+  // ---------------- knife-swipe knock: fast swipe topples a cut slice, weight conserved
+  {
+    const pcs0 = await page.evaluate(() => window.__CAKE__.api.getPieces());
+    const w0 = await page.evaluate(() => window.__CAKE__.api.getScale().weightInfo.pieceWeights.reduce((s, v) => s + v, 0));
+    const p = pcs0[0];
+    const s1 = await w2s(page, p.cx - 0.45, topY, p.cz - 0.05), s2 = await w2s(page, p.cx + 0.6, topY, p.cz + 0.35);
+    await dragScreen(page, s1.x, s1.y, s2.x, s2.y, { steps: 4, stepMs: 8 });
+    await sleep(120);
+    const kn = await page.evaluate(() => window.__CAKE__.api.getKnock());
+    await page.waitForFunction(() => window.__CAKE__.api.getCut() === null, null, { timeout: 30000 });
+    await sleep(700);
+    const pcs1 = await page.evaluate(() => window.__CAKE__.api.getPieces());
+    const tipped = pcs1.some((x) => x.tipped && x.tilt > 1.2) || kn.tipped >= 1;
+    check('fast knife swipe knocks a cut slice over (tip/topple)', kn.tipped >= 1 || tipped, JSON.stringify(kn));
+    const w1 = await page.evaluate(() => window.__CAKE__.api.getScale().weightInfo.pieceWeights.reduce((s, v) => s + v, 0));
+    check('tipped/slid slices keep exact total weight (finite, conserved)', Number.isFinite(w1) && Math.abs(w1 - w0) < 1e-6 && pcs1.every((x) => Number.isFinite(x.tilt + x.kx + x.kz + x.tiltLift)), `w0=${w0.toFixed(2)} w1=${w1.toFixed(2)}`);
 
-  // ---------------- plating Cake #1
+    // slow push slides instead of tipping: use a fresh 2-piece cake
+    await page.evaluate(() => { window.__CAKE__.api.loadCake(0); });
+    await sleep(500);
+    await cutWorldDrag(page, -1.25, 0, 1.25, 0);
+    const pc = (await page.evaluate(() => window.__CAKE__.api.getPieces()))[0];
+    const q1 = await w2s(page, pc.cx - 0.08, topY, pc.cz + 0.02), q2 = await w2s(page, pc.cx + 0.5, topY, pc.cz + 0.1);
+    await dragScreen(page, q1.x, q1.y, q2.x, q2.y, { steps: 20, stepMs: 24 });
+    await sleep(120);
+    const kn2 = await page.evaluate(() => window.__CAKE__.api.getKnock());
+    await page.waitForFunction(() => window.__CAKE__.api.getCut() === null, null, { timeout: 30000 });
+    await sleep(300);
+    expectSlide: {
+      const slid = await page.evaluate(() => window.__CAKE__.api.getPieces().some((x) => Math.hypot(x.kx, x.kz) > 0.01 || Math.abs(x.kvx) + Math.abs(x.kvz) > 0.01));
+      check('slow knife push slides a slice along the swipe (no topple)', (kn2.slides >= 1 || slid) && (kn2.tipped === 0 || slid), JSON.stringify({ kn2, slid }));
+    }
+  }
+
+  // ---------------- random target n across fresh cakes; retry keeps n
+  const rolled = await page.evaluate(async () => {
+    const seen = [];
+    for (let i = 0; i < 14; i++) { window.__CAKE__.api.nextCake(); seen.push(window.__CAKE__.api.getMission().targetN); }
+    return seen;
+  });
+  check('every fresh cake rolls a random target n in 2..8 (varies across cakes)', rolled.every((n) => n >= 2 && n <= 8 && Number.isInteger(n)) && new Set(rolled).size >= 3, rolled.join(','));
+
+  // ---------------- fresh cake #01, target 4, 위에서 view → 4 equal quarters
+  await page.evaluate(() => { window.__CAKE__.api.loadCake(0); window.__CAKE__.api.setTargetN(4); });
+  await sleep(600);
+  await setViewClick(page, '#viewTop');
+  await cutWorldDrag(page, -1.75, 0, 1.75, 0);
+  // second diameter (vertical) — hold mid-drag for the n-select screenshot (guide + 현재 2 / 4조각)
+  const c1 = await w2s(page, 0, topY, -1.75), c2 = await w2s(page, 0, topY, 1.75);
+  await dragScreen(page, c1.x, c1.y, c2.x, c2.y, { steps: 16, hold: true });
+  await sleep(120);
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.2-n-select.png` });
+  await page.mouse.up();
+  await waitCutDone(page);
+  const m4 = await page.evaluate(() => window.__CAKE__.api.getMission());
+  check('four exact quarters with 목표 4등분 · 현재 4 / 4조각', (await page.evaluate(() => window.__CAKE__.api.getPieces().length)) === 4 && m4.labelTarget === '목표 4등분' && m4.labelCount === '현재 4 / 4조각', JSON.stringify(m4));
+  const wsum = await page.evaluate(() => { const s = window.__CAKE__.api.getScale(); return { total: s.weightInfo.totalWeight, sum: s.weightInfo.pieceWeights.reduce((a, v) => a + v, 0), w: s.weightInfo.pieceWeights }; });
+  check('piece weights come from polygon areas and sum to the whole cake (600–1000 g)', Math.abs(wsum.sum - wsum.total) < 1e-6 && wsum.total >= 600 && wsum.total <= 1000, JSON.stringify(wsum));
+
+  // ---------------- plating on the 3D digital scale
+  await setViewClick(page, '#viewTilt');
   await page.click('#btnDone');
   await sleep(1700);
-  const bodies0 = await page.evaluate(() => window.__CAKE__.api.getBodies());
-  check('plating stage spawns one body per cut piece', bodies0.length === pieces.length, bodies0.length + ' vs ' + pieces.length);
-  check('stage switches to plating', (await page.evaluate(() => window.__CAKE__.api.stats().phase)) === 'plating');
-  check('plating shows the dedicated 다 담았어요 button and hides 케이크 완성', await page.evaluate(() => {
+  check('weighing stage: scale visible, dedicated 다 올렸어요 shown, 케이크 완성 hidden', await page.evaluate(() => {
     const f = document.getElementById('btnFinish'), d = document.getElementById('btnDone');
-    return !f.hidden && !f.disabled && d.hidden;
+    return window.__CAKE__.api.stats().phase === 'plating' && window.__CAKE__.api.getScale().scaleVisible && !f.hidden && !f.disabled && d.hidden;
   }));
+  check('mission switches to live scale count (현재 0 / 4조각)', (await page.evaluate(() => window.__CAKE__.api.getMission())).labelCount === '현재 0 / 4조각');
+  check('scale LCD starts at 0 g', (await page.evaluate(() => window.__CAKE__.api.getScale())).lcdDrawn === 0);
 
-  const step = await dropAllPieces(page);
-  check('every piece was dropped above the dish', step >= pieces.length, 'dropped ' + step);
-
-  // let everything settle, then shoot the calm plating screen: NO popup, dedicated button visible
-  await waitAllRest(page);
-  await sleep(700);
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.1-plating-btn.png` });
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-plating.png` });
+  // drop the 4 slices by tapping each staged piece
+  let dropped = 0;
+  for (let iter = 0; iter < 12; iter++) {
+    const cur = await page.evaluate(() => window.__CAKE__.api.getBodies());
+    const target = cur.find((b) => !b.held && b.holder && Math.hypot(b.x, b.z) > 1.15); // still staged off the pan
+    if (!target) break;
+    const s = await w2s(page, target.x, 0.32, target.z);
+    await page.mouse.click(s.x, s.y);
+    dropped++;
+    await sleep(700);
+  }
+  check('every staged piece was tapped toward the scale', dropped === 4, 'dropped=' + dropped);
+  await page.waitForFunction(() => { const bs = window.__CAKE__.api.getBodies(); return bs.length > 0 && bs.every((b) => b.resting && !b.held); }, null, { timeout: 90000 });
+  await sleep(1500);
+  const sc = await page.evaluate(() => window.__CAKE__.api.getScale());
+  check('live LCD shows the real total grams of the pieces on the pan', sc.lcdDrawn === Math.round(sc.total) && sc.total > 0, JSON.stringify({ total: sc.total, lcd: sc.lcdDrawn }));
+  check('all 4 slices counted on the scale (현재 4 / 4조각)', sc.placed === 4 && (await page.evaluate(() => window.__CAKE__.api.getMission())).labelCount === '현재 4 / 4조각', JSON.stringify({ placed: sc.placed, total: sc.total }));
+  check('per-piece landing chip showed 조각 #N · XXg readout', /^조각 \d · \d+g$/.test(sc.lastChip) && (await page.evaluate(() => window.__chipShows)) >= 1, JSON.stringify({ chip: sc.lastChip }));
   const popped = await page.evaluate(() => ({ shown: !document.getElementById('summarySheet').hidden, count: window.__summaryShows }));
-  check('NO automatic summary popup while/after plating (observer count = 0)', popped.count === 0 && !popped.shown, JSON.stringify(popped));
-  check('다 담았어요 button is still visible & enabled after settling', await page.evaluate(() => { const f = document.getElementById('btnFinish'); return !f.hidden && !f.disabled; }));
+  check('NO automatic result popup while/after placing pieces (observer count = 0)', popped.count === 0 && !popped.shown, JSON.stringify(popped));
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.2-scale.png` });
 
-  const st = await page.evaluate(() => window.__CAKE__.api.stats());
-  check('physics produced overflow (넘침 ≥ 1)', st.spilled >= 1, 'spilled=' + st.spilled);
-  check('physics produced fracture chunks (부서짐 ≥ 1)', st.broken >= 1, 'broken=' + st.broken);
-  const squashed = await page.evaluate(() => window.__CAKE__.api.getBodies().some((b) => b.squash < 0.985 || b.squashRest < 0.995));
-  check('physics produced squashed pieces', squashed);
-  // linger a few seconds: still nothing may pop up on its own
-  await sleep(3000);
-  const poppedLater = await page.evaluate(() => ({ shown: !document.getElementById('summarySheet').hidden, count: window.__summaryShows }));
-  check('still NO auto popup after lingering on the plating screen', poppedLater.count === 0 && !poppedLater.shown, JSON.stringify(poppedLater));
+  // viewpoint switching also works in the scale stage
+  await setViewClick(page, '#viewSide');
+  const vSide = await page.evaluate(() => window.__CAKE__.api.getView());
+  check('옆에서 preset works during weighing (low side angle ≤ 28°)', vSide.view === 'side' && vSide.elevationDeg <= 28, JSON.stringify({ el: vSide.elevationDeg }));
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-scale-side.png` });
+  await setViewClick(page, '#viewTop');
+  check('위에서 preset works during weighing (≥ 80°)', (await page.evaluate(() => window.__CAKE__.api.getView())).elevationDeg >= 80);
+  await setViewClick(page, '#viewTilt');
+  check('비스듬히 preset returns to the classic 3/4 angle (~36°)', Math.abs((await page.evaluate(() => window.__CAKE__.api.getView())).elevationDeg - 36) < 2);
+  check('still NO auto popup after lingering on the weighing screen', await page.evaluate(() => window.__summaryShows === 0 && document.getElementById('summarySheet').hidden));
 
-  // explicit finish → summary sheet
+  // ---------------- explicit 「다 올렸어요」 → accuracy result sheet
   await page.click('#btnFinish');
   await page.waitForFunction(() => !document.getElementById('summarySheet').hidden, null, { timeout: 5000 }).catch(() => {});
-  await sleep(400);
-  const sheetShown = await page.evaluate(() => !document.getElementById('summarySheet').hidden);
-  check('tapping 다 담았어요 opens the summary sheet', sheetShown);
-  const summaryText = await page.evaluate(() => document.getElementById('summaryStats').textContent);
-  check('summary format 잘랐어요 · 조각 N개 · 넘침 M개 · 부서짐 K개', /^잘랐어요 · 조각 \d+개 · 넘침 \d+개 · 부서짐 \d+개$/.test(summaryText), summaryText);
-  check('summary kicker is 담기 완료 (not the old auto-popup wording)', (await page.evaluate(() => document.querySelector('.sheet-kicker').textContent)) === '담기 완료');
-  await sleep(700);
-  const stats1 = await (await fetch(BASE + '/api/stats')).json();
-  check('server recorded the finished cake (cakes_finished ≥ 1)', stats1.cakes_finished >= 1 && stats1.topCakes.length >= 1, JSON.stringify(stats1.topCakes));
-
-  // ---------------- Cake #2: next cake must start completely clean
-  await page.click('#btnNext');
-  await sleep(1400);
-  check('다음 케이크 advances to cake #02 초코 가나슈 in slicing phase', (await page.evaluate(() => document.getElementById('cakeName').textContent)) === '초코 가나슈' && (await page.evaluate(() => window.__CAKE__.api.stats().phase)) === 'slicing');
-  check('new cake resets 완성 button to disabled and hides 다 담았어요', await page.evaluate(() => { const d = document.getElementById('btnDone'), f = document.getElementById('btnFinish'); return !d.hidden && d.disabled && f.hidden; }));
-  const info2 = await page.evaluate(() => window.__CAKE__.api.stageInfo());
-  check('Cake #2 stage is clean: 0 leftover holders / crumbs / bodies, baseline scene children', cleanStage(info2), JSON.stringify(info2));
-  await sleep(300);
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.1-next-cake-clean.png` });
-
-  // Cake #2: slice → plate → finish → next
-  await cutAndWait(page, -1.1, 0.25, 1.1, -0.3);
-  await cutAndWait(page, -0.3, -1.12, 0.35, 1.12);
+  await sleep(500);
+  const result = await page.evaluate(() => ({
+    shown: !document.getElementById('summarySheet').hidden,
+    label: document.getElementById('resultLabel').textContent,
+    pct: document.getElementById('resultPct').textContent,
+    mismatchHidden: document.getElementById('resultMismatch').hidden,
+    ideal: document.getElementById('idealLabel').textContent,
+    bars: [...document.querySelectorAll('#resultBars .wt-row')].map((r) => ({ name: r.querySelector('.wt-name').textContent, val: r.querySelector('.wt-val').textContent, grams: Number(r.dataset.grams), fill: r.querySelector('.wt-fill').style.width, target: r.querySelector('.wt-target').style.left })),
+    foot: document.getElementById('resultFoot').textContent,
+    retry: !!document.getElementById('btnRetry'), next: !!document.getElementById('btnNext'),
+    acc: window.__CAKE__.api.getScale().accuracy,
+  }));
+  check('tapping 다 올렸어요 opens the accuracy result sheet', result.shown && result.retry && result.next);
+  check('result shows 목표 4등분 일치율 + XX.X% matching the computed accuracy', result.label === '목표 4등분 일치율' && /^\d{1,3}\.\d%$/.test(result.pct) && result.pct === result.acc.accuracyPct.toFixed(1) + '%', JSON.stringify({ label: result.label, pct: result.pct, acc: result.acc.accuracyPct }));
+  check('4 quarter slices score high (≥ 85%) and count match hides the mismatch badge', result.acc.accuracyPct >= 85 && result.acc.accuracyPct <= 100 && result.acc.countMatch && result.mismatchHidden, 'pct=' + result.pct);
+  check('per-piece gram bars vs ideal weight line (4 rows, 조각 N · XXg)', result.bars.length === 4 && result.bars.every((b, i) => b.name === `조각 ${i + 1}` && /^\d+g$/.test(b.val) && b.target && parseFloat(b.fill) > 0) && /^이상적 무게 \d+g$/.test(result.ideal), JSON.stringify(result.bars));
+  check('bar grams sum to the recorded pieces (rounded ±2 g)', Math.abs(result.bars.reduce((s, b) => s + b.grams, 0) - result.acc.totalWeight) <= 2, 'sum=' + result.bars.reduce((s, b) => s + b.grams, 0) + ' total=' + result.acc.totalWeight.toFixed(1));
   await sleep(600);
-  const pieces2 = await page.evaluate(() => window.__CAKE__.api.getPieces());
-  check('Cake #2 slices again into ≥4 pieces (blade works after reset)', pieces2.length >= 4, 'pieces=' + pieces2.length);
+  const stats1 = await (await fetch(BASE + '/api/stats')).json();
+  check('server recorded the finish with accuracy (avgAccuracy/bestAccuracy present)', stats1.cakes_finished >= 1 && typeof stats1.avgAccuracy === 'number' && stats1.bestAccuracy >= 85, JSON.stringify({ n: stats1.cakes_finished, avg: stats1.avgAccuracy, best: stats1.bestAccuracy }));
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.2-result.png` });
+
+  // ---------------- 다시 자르기: same cake, same target n, clean stage
+  await page.click('#btnRetry');
+  await sleep(1200);
+  const afterRetry = await page.evaluate(() => ({ name: document.getElementById('cakeName').textContent, mission: window.__CAKE__.api.getMission(), phase: window.__CAKE__.api.stats().phase, info: window.__CAKE__.api.stageInfo(), btnDone: document.getElementById('btnDone').disabled, btnFinishHidden: document.getElementById('btnFinish').hidden }));
+  check('다시 자르기 reloads the SAME cake with the SAME target n (목표 4등분, 현재 1 / 4조각)', afterRetry.name === '딸기 생크림' && afterRetry.mission.targetN === 4 && afterRetry.mission.labelCount === '현재 1 / 4조각' && afterRetry.phase === 'slicing', JSON.stringify(afterRetry.mission));
+  check('retry stage is clean: 0 leftover holders / crumbs / bodies, 1 whole piece', cleanStage(afterRetry.info) && afterRetry.btnDone && afterRetry.btnFinishHidden, JSON.stringify(afterRetry.info));
+
+  // ---------------- count mismatch: cut only once (2 pieces) for target 4 → clear penalty + note
+  await setViewClick(page, '#viewTilt');
+  await cutWorldDrag(page, -1.3, 0.1, 1.3, -0.1);
   await page.click('#btnDone');
-  await sleep(1500);
-  const b2 = await page.evaluate(() => window.__CAKE__.api.getBodies());
-  check('Cake #2 plating has exactly its own pieces (no old bodies)', b2.length === pieces2.length, b2.length + ' vs ' + pieces2.length);
-  const step2 = await dropAllPieces(page);
-  check('Cake #2 pieces dropped', step2 >= pieces2.length, 'dropped ' + step2);
-  await waitAllRest(page);
-  await sleep(2000);
-  const popped2 = await page.evaluate(() => ({ shown: !document.getElementById('summarySheet').hidden, count: window.__summaryShows }));
-  check('Cake #2: still NO automatic popup during plating', popped2.count === 1 && !popped2.shown, JSON.stringify(popped2)); // exactly 1 = the manual tap on Cake #1
+  await sleep(1600);
   await page.click('#btnFinish');
   await sleep(500);
-  check('Cake #2: 다 담았어요 opens summary sheet', await page.evaluate(() => !document.getElementById('summarySheet').hidden));
+  const mis = await page.evaluate(() => ({ pct: document.getElementById('resultPct').textContent, mismatchHidden: document.getElementById('resultMismatch').hidden, mismatch: document.getElementById('resultMismatch').textContent, acc: window.__CAKE__.api.getScale().accuracy }));
+  check('count mismatch: 목표 4조각 / 실제 2조각 badge shown and % is clearly penalised (< 100)', !mis.mismatchHidden && mis.mismatch === '목표 4조각 / 실제 2조각' && mis.acc.accuracyPct < 90, JSON.stringify(mis));
+
+  // ---------------- 다음 케이크: fresh cake + fresh random target n + clean stage
+  const beforeN = 4;
   await page.click('#btnNext');
-  await sleep(1400);
-  check('Cake #3 is loaded (말차 크림) with a clean stage', (await page.evaluate(() => document.getElementById('cakeName').textContent)) === '말차 크림' && cleanStage(await page.evaluate(() => window.__CAKE__.api.stageInfo())));
-  const info3 = await page.evaluate(() => window.__CAKE__.api.stageInfo());
-  check('Cake #3 stage audit: 0 holders in scene & at baseline', info3.holders === 0 && info3.holdersInScene === 0 && info3.sceneChildren === info3.baselineChildren && info3.crumbs === 0, JSON.stringify(info3));
+  await sleep(1300);
+  const afterNext = await page.evaluate(() => ({ name: document.getElementById('cakeName').textContent, mission: window.__CAKE__.api.getMission(), phase: window.__CAKE__.api.stats().phase, info: window.__CAKE__.api.stageInfo() }));
+  check('다음 케이크 advances to cake #02 with a fresh random target n in 2..8 (≠ 4)', afterNext.name === '초코 가나슈' && afterNext.mission.targetN >= 2 && afterNext.mission.targetN <= 8 && afterNext.mission.targetN !== beforeN && afterNext.mission.labelCount === `현재 1 / ${afterNext.mission.targetN}조각` && afterNext.phase === 'slicing', JSON.stringify(afterNext.mission));
+  check('next cake stage is clean (zero overlap: baseline scene children, no crumbs/holders)', cleanStage(afterNext.info), JSON.stringify(afterNext.info));
 
-  // catalog select while slicing: switch to 바스크 치즈 → clean stage
-  await page.click('#btnCatalog'); await sleep(500);
-  const picked = await page.evaluate(() => {
-    const items = [...document.querySelectorAll('#catalogGrid .cat-item')];
-    const el = items.find((b) => b.textContent.includes('바스크 치즈'));
-    if (el) el.click(); return !!el;
-  });
-  await sleep(1400);
-  check('catalog drawer selects another cake (바스크 치즈) cleanly', picked && (await page.evaluate(() => document.getElementById('cakeName').textContent)) === '바스크 치즈' && cleanStage(await page.evaluate(() => window.__CAKE__.api.stageInfo())));
-
-  // catalog switch mid-plating: cut, plate, then pick another cake from the catalog → clean
-  await cutAndWait(page, -1.0, 0.2, 1.0, -0.2);
-  await page.click('#btnDone');
-  await sleep(1500);
-  await page.evaluate(() => window.__CAKE__.api.loadCakeById('strawberry-fresh-cream'));
-  await sleep(1200);
-  const info4 = await page.evaluate(() => window.__CAKE__.api.stageInfo());
-  check('switching cake mid-plating resets cleanly (0 holders, baseline scene, 1 piece)', cleanStage(info4), JSON.stringify(info4));
+  // ---------------- 자유 회전 toggle: drags orbit instead of slicing; toggling back returns to cutting
+  await page.click('#viewFree');
+  await sleep(300);
+  check('자유 회전 toggles OrbitControls on (button + icon active)', await page.evaluate(() => window.__CAKE__.api.getView().rotateMode && document.getElementById('viewFree').classList.contains('active') && document.getElementById('btnRotate').classList.contains('active')));
+  const before = await page.evaluate(() => window.__CAKE__.api.getView().pos);
+  const mid = await w2s(page, 0, topY, 0);
+  await dragScreen(page, mid.x - 60, mid.y, mid.x + 60, mid.y, { steps: 8 });
+  await sleep(400);
+  const orbit = await page.evaluate(() => ({ v: window.__CAKE__.api.getView(), pieces: window.__CAKE__.api.getPieces().length }));
+  check('dragging in 자유 회전 orbits the camera without slicing', orbit.v.rotateMode && orbit.v.pos.some((p, i) => Math.abs(p - before[i]) > 0.05) && orbit.pieces === 1);
+  await page.click('#viewFree');
+  await waitViewSettled(page);
+  check('toggling 자유 회전 off returns to cutting mode cleanly', !(await page.evaluate(() => window.__CAKE__.api.getView().rotateMode)));
   await browser.close();
 }
 
-console.log('\n[E2E] desktop 1440×900 hero + slow cut + catalog');
+console.log('\n[E2E] desktop 1440×900 — viewpoints + top-down cut');
 {
   const { browser, page } = await openBrowser({ width: 1440, height: 900 }, false);
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__CAKE_READY__ === true, null, { timeout: 90000 });
   await sleep(2600);
   await page.screenshot({ path: `${OUT}/cake-slice-3d-desktop-hero.png` });
+  await setViewClick(page, '#viewTop');
+  const dv = await page.evaluate(() => window.__CAKE__.api.getView());
+  check('desktop: 위에서 view is overhead (≥ 80°)', dv.view === 'top' && dv.elevationDeg >= 80, 'el=' + dv.elevationDeg);
+  await setViewClick(page, '#viewSide');
+  const ds = await page.evaluate(() => window.__CAKE__.api.getView());
+  check('desktop: 옆에서 view is a low side angle (≤ 28°)', ds.view === 'side' && ds.elevationDeg <= 28, 'el=' + ds.elevationDeg);
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-v1.2-side.png` });
+  await setViewClick(page, '#viewTop');
   const topD = await page.evaluate(() => window.__CAKE__.api.cakeTop());
-  // watch from inside the page so the stroke is caught even at low SwiftShader frame rates
-  await page.evaluate(() => {
-    window.__sawCut = { started: false, phase: null, pose: null, knifeY: null };
-    const iv = setInterval(() => {
-      const c = window.__CAKE__.api.getCut();
-      if (c) { window.__sawCut.started = true; window.__sawCut.phase = c.phase; window.__sawCut.pose = c.pose; window.__sawCut.knifeY = c.knifeY; }
-      else if (window.__sawCut.started) clearInterval(iv);
-    }, 25);
-  });
-  await dragWorld(page, -1.2, -0.2, 1.2, 0.25, 16);
-  await page.waitForFunction(() => window.__sawCut.started, null, { timeout: 6000 }).catch(() => {});
+  const da = await w2s(page, 0, topD, -1.8), db = await w2s(page, 0, topD, 1.8);
+  await dragScreen(page, da.x, da.y, db.x, db.y, { steps: 16 });
   await waitCutDone(page);
-  const saw = await page.evaluate(() => window.__sawCut);
-  check('desktop: slow cut stroke plays out on drag release (blade descends into the top)', saw.started && saw.pose && saw.pose.y < topD - 0.01 && saw.pose.y > 0.2, JSON.stringify(saw));
-  check('desktop: cut finishes into 2 pieces & unlocks 완성', (await page.evaluate(() => window.__CAKE__.api.getPieces().length)) === 2 && !(await page.evaluate(() => document.getElementById('btnDone').disabled)));
-  await page.click('#btnCatalog'); await sleep(800);
-  check('desktop catalog shows 50 cakes', (await page.evaluate(() => document.querySelectorAll('#catalogGrid .cat-item').length)) === 50);
-  await page.screenshot({ path: `${OUT}/cake-slice-3d-catalog.png` });
+  const dp = await page.evaluate(() => ({ pieces: window.__CAKE__.api.getPieces().length, cut: window.__CAKE__.api.getCut() }));
+  check('desktop: slicing works accurately from the top-down view (vertical diameter → 2 halves)', dp.pieces === 2 && dp.cut === null, 'pieces=' + dp.pieces);
+  await setViewClick(page, '#viewTilt');
+  check('desktop: 비스듬히 returns to ~36°', Math.abs((await page.evaluate(() => window.__CAKE__.api.getView())).elevationDeg - 36) < 2);
+  await page.click('#viewTop'); await waitViewSettled(page);
+  await page.screenshot({ path: `${OUT}/cake-slice-3d-desktop-topview.png` });
   await browser.close();
 }
 

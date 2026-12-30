@@ -13,6 +13,12 @@ import {
   CUT_TIMING, createCut, stepCut, cutPose, cutPart, cutDurations, cutGap, easeInOutCubic,
 } from '../public/js/slicing.js';
 import { StageRegistry } from '../public/js/stage.js';
+import {
+  TARGET_CHOICES, randomTargetN, isValidTarget, estimateCakeWeight, computePieceWeights,
+  computeAccuracy, sumWeights, formatGrams, formatPct,
+} from '../public/js/scale.js';
+import { AIM, screenDirToGround, anchoredDir, computeAim, lineChord } from '../public/js/aim.js';
+import { KNOCK, tipThreshold, knockOutcome, bladeTouches, applyKnock, stepKnock, neighborPush } from '../public/js/knock.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -382,6 +388,206 @@ await test('a corrupted body (NaN position/velocity) is laid back down and stays
   assert.ok(Number.isFinite(sim.summary().spilled));
 });
 
+
+console.log('\n[8] Equal-share digital scale math (v1.2.0)');
+await test('randomTargetN draws integers in 2..8 and never repeats the previous target', () => {
+  const seen = new Set();
+  for (let i = 0; i < 400; i++) {
+    const n = randomTargetN(mulberry32(1000 + i), null);
+    assert.ok(Number.isInteger(n) && n >= 2 && n <= 8, 'n=' + n);
+    seen.add(n);
+  }
+  assert.equal(seen.size, 7, 'covers 2..8: ' + [...seen].sort());
+  assert.deepEqual([...TARGET_CHOICES], [2, 3, 4, 5, 6, 7, 8]);
+  for (let prev = 2; prev <= 8; prev++) {
+    for (let i = 0; i < 60; i++) assert.notEqual(randomTargetN(mulberry32(i * 31 + prev), prev), prev);
+  }
+  assert.ok(isValidTarget(2) && isValidTarget(8) && !isValidTarget(1) && !isValidTarget(9) && !isValidTarget(NaN));
+});
+await test('every one of the 50 cakes gets a realistic bakery weight (600–1000 g) that varies by type/height', () => {
+  const weights = CAKES.map((c) => estimateCakeWeight(c));
+  for (let i = 0; i < CAKES.length; i++) assert.ok(weights[i] >= 600 && weights[i] <= 1000, CAKES[i].id + ' ' + weights[i]);
+  assert.ok(new Set(weights).size >= 15, 'weights vary across cakes: ' + new Set(weights).size);
+  const cheese = CAKES.find((c) => /치즈/.test(c.id + c.name + c.tags.join(' ')));
+  const light = CAKES.find((c) => /시폰|카스테라|롤/.test(c.id + c.name + c.tags.join(' ')));
+  if (cheese && light) assert.ok(estimateCakeWeight(cheese) >= estimateCakeWeight(light), 'dense cheese >= light sponge');
+  assert.ok(estimateCakeWeight(null) >= 600);
+});
+await test('piece weights follow real polygon area (+ small topping share) and are conserved', () => {
+  const recipe = CAKES[0];
+  const poly = makeBasePolygon('round', { radius: 1 });
+  const r = splitPolygonByLine(poly, 0, 0, 1, 0, 0.001);
+  const w = computePieceWeights([{ area: r.areaA, decor: [] }, { area: r.areaB, decor: [] }], recipe);
+  assert.equal(w.totalWeight, estimateCakeWeight(recipe));
+  assert.ok(Math.abs(w.pieceWeights.reduce((s, v) => s + v, 0) - w.totalWeight) < 1e-6, 'sum conserved');
+  assert.ok(Math.abs(w.pieceWeights[0] - w.pieceWeights[1]) / w.totalWeight < 0.02, 'halves weigh alike');
+  const w2 = computePieceWeights([{ area: 0.9, decor: [] }, { area: 0.3, decor: [] }, { area: 0.6, decor: [] }], recipe);
+  assert.ok(w2.pieceWeights[0] > w2.pieceWeights[2] && w2.pieceWeights[2] > w2.pieceWeights[1], 'proportional to area');
+  assert.ok(Math.abs(sumWeights(w2.pieceWeights) - w2.totalWeight) < 1e-6);
+  const plain = computePieceWeights([{ area: 1, decor: [] }, { area: 1, decor: [] }], recipe).pieceWeights;
+  const topped = computePieceWeights([{ area: 1, decor: [] }, { area: 1, decor: [1, 1, 1] }], recipe).pieceWeights;
+  assert.ok(topped[1] > plain[1] && topped[1] > topped[0], 'topped slice weighs a little more');
+  assert.ok(Math.abs(topped[0] + topped[1] - plain[0] - plain[1]) < 1e-6, 'topping share conserved');
+  // degenerate input stays finite and conserved
+  const deg = computePieceWeights([{ area: 0, decor: [] }, { area: NaN, decor: [] }], recipe);
+  assert.ok(Math.abs(deg.pieceWeights[0] - deg.totalWeight / 2) < 1e-6);
+  assert.deepEqual(computePieceWeights([], recipe).pieceWeights, []);
+  assert.ok(Math.abs(computePieceWeights([], recipe).totalWeight - estimateCakeWeight(recipe)) < 1e-9);
+});
+await test('accuracy: exact equal N pieces → 100.0%; 100% is only possible with a matching count', () => {
+  const a = computeAccuracy([150, 150, 150, 150], 4);
+  assert.equal(a.accuracyPct, 100); assert.equal(a.countMatch, true); assert.equal(a.idealWeight, 150);
+  assert.equal(computeAccuracy([100, 100, 100], 3).accuracyPct, 100);
+  assert.equal(computeAccuracy([75, 75, 75, 75, 75, 75, 75, 75], 8).accuracyPct, 100);
+  assert.equal(computeAccuracy([400, 400], 2).accuracyPct, 100);
+  const few = computeAccuracy([150, 150, 150], 4);       // equal, but only 3 of 4 slices
+  const many = computeAccuracy([120, 120, 120, 120, 120], 4); // 5 instead of 4
+  assert.equal(few.countMatch, false); assert.equal(many.countMatch, false);
+  assert.ok(few.accuracyPct < 100 && few.accuracyPct > 0, 'few pct=' + few.accuracyPct);
+  assert.ok(many.accuracyPct < 100 && many.accuracyPct > 0, 'many pct=' + many.accuracyPct);
+  assert.ok(few.accuracyPct <= 99 && many.accuracyPct <= 99, 'count mismatch can never score 100');
+  assert.ok(many.accuracyPct > few.accuracyPct, 'a near-split scores higher than a missing slice');
+});
+await test('accuracy: slightly uneven split lands in the mid-90s', () => {
+  const a = computeAccuracy([142, 158, 148, 152], 4);
+  assert.ok(a.accuracyPct >= 95 && a.accuracyPct <= 97, 'pct=' + a.accuracyPct);
+  const b = computeAccuracy([160, 140, 155, 145], 4);
+  assert.ok(b.accuracyPct >= 93 && b.accuracyPct <= 97, 'pct=' + b.accuracyPct);
+  assert.ok(a.accuracyPct > b.accuracyPct, 'closer split scores higher');
+});
+await test('accuracy: wildly uneven split drops to ~50–70% and a whole uncut cake scores very low', () => {
+  const a = computeAccuracy([40, 80, 180, 300], 4);
+  assert.ok(a.accuracyPct >= 50 && a.accuracyPct <= 70, 'pct=' + a.accuracyPct);
+  const sliver = computeAccuracy([590, 5, 3, 2], 4);
+  assert.ok(sliver.accuracyPct < 30, 'sliver pct=' + sliver.accuracyPct);
+  const whole = computeAccuracy([800], 4);
+  assert.ok(whole.accuracyPct < 10 && whole.countMatch === false, 'whole pct=' + whole.accuracyPct);
+});
+await test('accuracy: NaN / empty / zero-target safety — always finite 0..100', () => {
+  for (const [ws, n] of [[[], 4], [[NaN, 100, 100], 3], [null, 4], [[0, 0, 0, 0], 4], [[100, 100], NaN], [[100, 100], 0], [[Infinity, 50, 50], 3], [[-5, 100], 2], [[150], undefined]]) {
+    const r = computeAccuracy(ws, n);
+    assert.ok(Number.isFinite(r.accuracyPct) && r.accuracyPct >= 0 && r.accuracyPct <= 100, JSON.stringify([ws, n, r]));
+    assert.ok(Number.isFinite(r.idealWeight) && Number.isFinite(r.totalWeight));
+  }
+  assert.equal(computeAccuracy([150, 150, 150, 150], 4).accuracyPct, 100);
+  assert.equal(formatPct(96.44), '96.4%'); assert.equal(formatGrams(152.4), '152g'); assert.equal(formatPct(NaN), '0.0%');
+});
+
+console.log('\n[9] Free-angle aiming math (v1.2.0)');
+const roundPoly = makeBasePolygon('round', { radius: 1 });
+await test('screenDirToGround maps the drag gesture 1:1 onto the table plane', () => {
+  const basis = { right: [1, 0], up: [0, -1] }; // overhead & 3/4 & side all project to this ground basis
+  const right = screenDirToGround(60, 0, basis);
+  assert.ok(right && Math.abs(right.x - 1) < 1e-9 && Math.abs(right.z) < 1e-9);
+  const up = screenDirToGround(0, -60, basis);
+  assert.ok(up && Math.abs(up.x) < 1e-9 && Math.abs(up.z + 1) < 1e-9);
+  const diag = screenDirToGround(30, -30, basis);
+  assert.ok(diag && Math.abs(diag.x - Math.SQRT1_2) < 1e-6 && Math.abs(diag.z + Math.SQRT1_2) < 1e-6);
+  const rot = { right: [0, 1], up: [1, 0] }; // camera orbited 90°: basis follows
+  const r2 = screenDirToGround(10, 0, rot);
+  assert.ok(Math.abs(r2.x) < 1e-9 && Math.abs(r2.z - 1) < 1e-9);
+  assert.equal(screenDirToGround(0, 0, basis), null);
+  assert.equal(screenDirToGround(10, 0, null), null);
+});
+await test('diameter aim: the line passes through the cake centre with the exact swipe angle', () => {
+  const dir = screenDirToGround(50, -50, { right: [1, 0], up: [0, -1] });
+  const aim = computeAim({ mode: 'diameter', dir, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(aim.active && aim.hits);
+  assert.ok(Math.abs(aim.px) < 1e-9 && Math.abs(aim.pz) < 1e-9, 'anchored at centre');
+  assert.ok(Math.abs(aim.ux - Math.SQRT1_2) < 1e-6 && Math.abs(aim.uz + Math.SQRT1_2) < 1e-6);
+  assert.ok(Math.abs(aim.yaw - Math.atan2(-aim.uz, aim.ux)) < 1e-12, 'blade yaw matches the line');
+  assert.ok(Math.abs(aim.chord.len - 2) < 0.06, 'chord spans the cake: ' + aim.chord.len);
+  assert.ok(Math.hypot(aim.entry[0], aim.entry[1]) > 0.9 && Math.hypot(aim.exit[0], aim.exit[1]) > 0.9, 'rim entry/exit dots');
+  assert.ok(Math.abs(aim.entry[0] + aim.exit[0]) < 0.06 && Math.abs(aim.entry[1] + aim.exit[1]) < 0.06, 'opposite rim points');
+});
+await test('free aim: the line pivots around the start point on the cake (organic off-centre cuts)', () => {
+  const anchor = [0.25, -0.4];
+  const dir = anchoredDir(anchor[0], anchor[1], 1.0, -0.4);
+  const aim = computeAim({ mode: 'free', anchor, dir, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(aim.hits && Math.abs(aim.pz + 0.4) < 1e-9, 'line stays on z=-0.4 (off-centre)');
+  assert.ok(aim.chord.len > 1.5 && aim.chord.len < 2.0, 'chord ' + aim.chord.len.toFixed(2));
+  assert.ok(aim.entry[0] < anchor[0] && aim.exit[0] > anchor[0], 'covers both sides of the start point');
+  const d2 = anchoredDir(0, 0, 1, 1);
+  const a2 = computeAim({ mode: 'free', anchor: [0, 0], dir: d2, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(Math.abs(a2.yaw - (-Math.PI / 4)) < 1e-9, 'blade yaw follows the 45° cut immediately');
+  assert.equal(anchoredDir(0, 0, 0.01, 0, 0.04), null, 'tiny movement gives no direction');
+});
+await test('aim against several cut pieces spans every piece; a line missing the cake has no chord', () => {
+  const r = splitPolygonByLine(roundPoly, 0, 0, 1, 0, 0.001);
+  const aim = computeAim({ mode: 'diameter', dir: { x: 1, z: 0.2 }, center: [0, 0], polygons: [r.a, r.b] });
+  assert.ok(aim.hits && aim.chord.len > 1.7, 'spans both halves: ' + aim.chord.len);
+  const miss = computeAim({ mode: 'free', anchor: [0, 1.5], dir: { x: 1, z: 0 }, center: [0, 0], polygons: [roundPoly] });
+  assert.equal(miss.active, true); assert.equal(miss.hits, false); assert.equal(miss.chord, null);
+  const bad = computeAim({ mode: 'diameter', dir: null, center: [0, 0], polygons: [roundPoly] });
+  assert.equal(bad.active, false);
+  assert.equal(lineChord([], 0, 0, 1, 0), null);
+  assert.ok(AIM.deadZonePx <= 10);
+});
+
+console.log('\n[10] Knife-swipe knock physics (v1.2.0)');
+function makePiece(area, cx = 0, cz = 0) {
+  return {
+    cx, cz, dx: 0, dz: 0, area, poly: makeBasePolygon('round', { radius: Math.sqrt(area / Math.PI) }), decor: [],
+    kx: 0, kz: 0, kvx: 0, kvz: 0, tilt: 0, tiltVel: 0, tiltExtent: 0, tiltLift: 0, tipped: false, knockCooldown: 0,
+  };
+}
+await test('slow blade touch pushes (slides) a slice; a fast swipe topples it', () => {
+  assert.equal(knockOutcome(0.8, 0.4), 'none');
+  assert.equal(knockOutcome(0.8, 1.2), 'slide');
+  assert.equal(knockOutcome(0.8, 5.0), 'tip');
+  const slow = makePiece(0.8);
+  assert.equal(applyKnock(slow, 1, 0, 1.2, slow.poly), 'slide');
+  assert.ok(slow.kvx > 0.2 && slow.tilt === 0, 'slides without tipping');
+  for (let i = 0; i < 60; i++) stepKnock(slow, 1 / 60);
+  assert.ok(slow.kx > 0.05, 'slice moved along the swipe: ' + slow.kx.toFixed(3));
+  assert.equal(slow.tilt, 0); assert.equal(slow.tiltLift, 0);
+  const fast = makePiece(0.8);
+  assert.equal(applyKnock(fast, 0, 1, 5.0, fast.poly), 'tip');
+  assert.equal(fast.tipped, true);
+  for (let i = 0; i < 120; i++) stepKnock(fast, 1 / 60);
+  assert.ok(fast.tilt > 1.4 && fast.tilt <= KNOCK.maxTilt + 1e-9, 'toppled to ~87°: ' + fast.tilt.toFixed(3));
+  assert.ok(fast.tiltLift > 0.05, 'pivots up on its edge: ' + fast.tiltLift.toFixed(3));
+  assert.ok(fast.kz > 0.02, 'also nudged forward');
+});
+await test('narrow/small slices tip more easily than large ones', () => {
+  assert.ok(tipThreshold(0.15) < tipThreshold(0.5) && tipThreshold(0.5) < tipThreshold(1.2));
+  const narrow = makePiece(0.15), big = makePiece(1.2);
+  assert.equal(applyKnock(narrow, 1, 0, 2.0, narrow.poly), 'tip');
+  assert.equal(applyKnock(big, 1, 0, 2.0, big.poly), 'slide');
+});
+await test('a slice already on its side only slides further and cooldown rate-limits hits', () => {
+  const p = makePiece(0.4);
+  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'tip');
+  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'none', 'cooldown blocks an immediate repeat');
+  p.knockCooldown = 0;
+  const v0 = p.kvx;
+  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'slide');
+  assert.ok(p.kvx > v0);
+});
+await test('knock integration is NaN-safe and tipping/sliding never changes polygon area or scale weight', () => {
+  const p = makePiece(0.6);
+  p.kvx = NaN; p.tilt = NaN; p.tiltVel = Infinity; p.kx = undefined;
+  stepKnock(p, 1 / 60);
+  assert.ok(Number.isFinite(p.kx + p.kz + p.kvx + p.kvz + p.tilt + p.tiltLift), 'finite after NaN input');
+  const recipe = CAKES[0];
+  const before = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
+  applyKnock(p, 1, 0, 6, p.poly);
+  for (let i = 0; i < 120; i++) stepKnock(p, 1 / 60);
+  const after = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
+  assert.equal(after, before, 'weight identical after tipping');
+  assert.ok(p.tilt > 1.4 && Number.isFinite(p.tiltLift));
+  // neighbour nudge
+  const a = makePiece(0.5, 0, 0), b = makePiece(0.5, 0.55, 0);
+  a.kvx = 1.5;
+  neighborPush([a, b]);
+  assert.ok(b.kvx > 0 && a.kvx < 1.5, 'neighbour nudged: ' + b.kvx.toFixed(3));
+  // blade contact test
+  const square = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+  assert.equal(bladeTouches(square, 0, 0, 0.18), true);
+  assert.equal(bladeTouches(square, 0.62, 0, 0.18), true);
+  assert.equal(bladeTouches(square, 0.9, 0, 0.18), false);
+});
+
 console.log('\n[4] Server API (memory fallback + no-cache headers)');
 const PORT = 4100 + Math.floor(Math.random() * 400);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -389,12 +595,12 @@ const srv = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...proces
 srv.stdout.on('data', () => {}); srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
 for (let i = 0; i < 60; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch (_) {} await new Promise((r) => setTimeout(r, 150)); }
 
-await test('GET /api/health returns ok, version 1.1.0', async () => {
+await test('GET /api/health returns ok, version 1.2.0', async () => {
   const r = await fetch(BASE + '/api/health'); const j = await r.json();
-  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.1.0');
+  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.2.0');
   assert.ok('connected' in j.db);
 });
-await test('POST /api/finish records session + gallery, GET /api/stats aggregates', async () => {
+await test('POST /api/finish records session + gallery (old payload still works), GET /api/stats aggregates', async () => {
   for (let i = 0; i < 2; i++) {
     const r = await fetch(BASE + '/api/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'test-tok', cakeId: i ? 'choco-ganache' : 'strawberry-fresh-cream', pieces: 6 + i, spilled: 1, broken: i }) });
     const j = await r.json(); assert.equal(j.ok, true);
@@ -407,25 +613,46 @@ await test('POST /api/finish records session + gallery, GET /api/stats aggregate
   assert.ok(st.pieces_plated >= 13);
   assert.ok(st.topCakes.length >= 1);
 });
+await test('POST /api/finish accepts v1.2.0 equal-share fields (targetN, actualN, accuracyPct) and sanitises them', async () => {
+  const r = await fetch(BASE + '/api/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'acc-tok', cakeId: 'strawberry-fresh-cream', pieces: 4, spilled: 0, broken: 0, targetN: 4, actualN: 4, accuracyPct: 96.44 }) });
+  const j = await r.json(); assert.equal(j.ok, true); assert.equal(j.stored, 'memory');
+  assert.equal(j.session.target_n, 4); assert.equal(j.session.actual_n, 4); assert.equal(j.session.accuracy_pct, 96.4);
+  const r2 = await fetch(BASE + '/api/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'acc-tok', cakeId: 'choco-ganache', pieces: 5, spilled: 0, broken: 0, targetN: 4, actualN: 5, accuracyPct: 72.8 }) });
+  const j2 = await r2.json(); assert.equal(j2.session.accuracy_pct, 72.8); assert.equal(j2.session.best_accuracy_pct, 96.4, 'best accuracy kept');
+  const r3 = await fetch(BASE + '/api/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'acc-tok', cakeId: 'choco-ganache', pieces: 2, targetN: 'NaN!', actualN: -3, accuracyPct: 500 }) });
+  const j3 = await r3.json(); assert.equal(j3.ok, true); assert.equal(j3.session.accuracy_pct, 100, 'clamped 0..100'); assert.equal(j3.session.actual_n, 0);
+  const st = await (await fetch(BASE + '/api/stats')).json();
+  assert.ok(typeof st.avgAccuracy === 'number' && st.avgAccuracy <= 100 && st.bestAccuracy <= 100, JSON.stringify({ avg: st.avgAccuracy, best: st.bestAccuracy }));
+});
 await test('static assets served with Cache-Control: no-cache and ?v= query in index.html', async () => {
-  for (const p of ['/', '/css/style.css', '/js/app.js', '/js/cakes50.js']) {
+  for (const p of ['/', '/css/style.css', '/js/app.js', '/js/cakes50.js', '/js/scale.js', '/js/aim.js', '/js/knock.js']) {
     const r = await fetch(BASE + p);
     assert.equal(r.status, 200, p);
     const cc = r.headers.get('cache-control') || '';
     assert.ok(cc.includes('no-cache'), p + ' cache-control=' + cc);
-    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.1.0')); assert.ok(html.includes('/js/app.js?v=1.1.0')); }
+    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.2.0')); assert.ok(html.includes('/js/app.js?v=1.2.0')); }
   }
 });
-await test('index.html has the dedicated 「다 담았어요」 button (hidden until plating) and no auto-popup trigger', async () => {
+await test('index.html has the dedicated 「다 올렸어요」 button (hidden until weighing) and no auto-popup trigger', async () => {
   const html = await (await fetch(BASE + '/')).text();
   assert.ok(html.includes('id="btnFinish"'), 'btnFinish exists');
-  assert.ok(/<button id="btnFinish"[^>]*\bhidden\b/.test(html), 'btnFinish hidden until plating');
-  assert.ok(html.includes('다 담았어요'), 'dedicated done button label');
+  assert.ok(/<button id="btnFinish"[^>]*\bhidden\b/.test(html), 'btnFinish hidden until weighing');
+  assert.ok(html.includes('다 올렸어요'), 'dedicated done button label');
   assert.ok(!html.includes('접시에 다 담았어요'), 'old automatic popup kicker removed');
+  assert.ok(!html.includes('다 담았어요'), 'old plating label replaced');
 });
-await test('package.json version bumped to 1.1.0', async () => {
+await test('index.html has the mission bar, viewpoint bar (비스듬히/위에서/옆에서/자유 회전) and accuracy result sheet', async () => {
+  const html = await (await fetch(BASE + '/')).text();
+  for (const id of ['missionTarget', 'missionCount', 'viewTilt', 'viewTop', 'viewSide', 'viewFree', 'resultLabel', 'resultPct', 'resultMismatch', 'resultBars', 'btnRetry', 'btnNext', 'landChip']) {
+    assert.ok(html.includes(`id="${id}"`), 'missing #' + id);
+  }
+  for (const label of ['비스듬히', '위에서', '옆에서', '자유 회전', '다시 자르기', '다음 케이크']) assert.ok(html.includes(label), 'missing label ' + label);
+  // no manual n picker (random mission target)
+  assert.ok(!/id="targetPicker"/.test(html));
+});
+await test('package.json version bumped to 1.2.0', async () => {
   const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.1.0');
+  assert.equal(pkg.version, '1.2.0');
 });
 await test('index.html contains no unicode emoji in buttons (inline SVG only)', async () => {
   const html = await (await fetch(BASE + '/')).text();

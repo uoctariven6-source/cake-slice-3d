@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { makePool, initDb, recordFinish, getStats } from './lib/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 export const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
@@ -80,16 +80,23 @@ app.post('/api/finish', async (req, res, next) => {
     const cakeId = String(body.cakeId || '').slice(0, 64);
     if (!cakeId) return res.status(400).json({ ok: false, error: 'cakeId required' });
     const pieces = clampInt(body.pieces), spilled = clampInt(body.spilled), broken = clampInt(body.broken);
+    const targetN = clampOptInt(body.targetN, 1, 64), actualN = clampOptInt(body.actualN, 0, 600), accuracyPct = clampAccuracy(body.accuracyPct);
     if (await ensureDb()) {
-      const row = await recordFinish(pool, { token, cakeId, pieces, spilled, broken });
+      const row = await recordFinish(pool, { token, cakeId, pieces, spilled, broken, targetN, actualN, accuracyPct });
       return res.json({ ok: true, stored: 'db', session: row });
     }
     // memory fallback
     let s = mem.sessions.get(token);
-    if (!s) { s = { browser_token: token, cakes_finished: 0, pieces_plated: 0, pieces_spilled: 0, pieces_broken: 0, favorite_cake_id: cakeId, favorite_count: 0 }; mem.sessions.set(token, s); }
+    if (!s) { s = { browser_token: token, cakes_finished: 0, pieces_plated: 0, pieces_spilled: 0, pieces_broken: 0, favorite_cake_id: cakeId, favorite_count: 0, target_n: null, actual_n: null, accuracy_pct: null, best_accuracy_pct: null }; mem.sessions.set(token, s); }
     s.cakes_finished++; s.pieces_plated += pieces; s.pieces_spilled += spilled; s.pieces_broken += broken;
+    if (targetN !== null) s.target_n = targetN;
+    if (actualN !== null) s.actual_n = actualN;
+    if (accuracyPct !== null) {
+      s.accuracy_pct = accuracyPct;
+      s.best_accuracy_pct = s.best_accuracy_pct === null || s.best_accuracy_pct === undefined ? accuracyPct : Math.max(s.best_accuracy_pct, accuracyPct);
+    }
     if (s.favorite_cake_id === cakeId) s.favorite_count++; else if (s.favorite_count <= 1) { s.favorite_cake_id = cakeId; s.favorite_count = 1; } else s.favorite_count--;
-    mem.gallery.push({ browser_token: token, cake_id: cakeId, slice_count: pieces, spilled_count: spilled, broken_count: broken });
+    mem.gallery.push({ browser_token: token, cake_id: cakeId, slice_count: pieces, spilled_count: spilled, broken_count: broken, target_n: targetN, actual_n: actualN, accuracy_pct: accuracyPct });
     res.json({ ok: true, stored: 'memory', session: s });
   } catch (e) { next(e); }
 });
@@ -108,7 +115,10 @@ app.get('/api/stats', async (req, res, next) => {
     const byCake = new Map();
     for (const g of mem.gallery) byCake.set(g.cake_id, (byCake.get(g.cake_id) || 0) + 1);
     const topCakes = [...byCake.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([cake_id, finished]) => ({ cake_id, finished }));
-    res.json({ ok: true, stored: 'memory', ...totals, topCakes, favoriteBySessions: [] });
+    const accs = mem.gallery.map((g) => g.accuracy_pct).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const avgAccuracy = accs.length ? Math.round((accs.reduce((a, v) => a + v, 0) / accs.length) * 10) / 10 : null;
+    const bestAccuracy = accs.length ? Math.max(...accs) : null;
+    res.json({ ok: true, stored: 'memory', ...totals, topCakes, favoriteBySessions: [], avgAccuracy, bestAccuracy });
   } catch (e) { next(e); }
 });
 
@@ -126,6 +136,18 @@ function clampInt(v) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.min(600, n);
+}
+function clampOptInt(v, min, max) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+function clampAccuracy(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
 }
 
 const PORT = Number(process.env.PORT) || 3000;

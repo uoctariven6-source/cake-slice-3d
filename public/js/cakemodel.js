@@ -9,6 +9,9 @@ import {
   makeCrossSectionTexture, makeTopTexture, makeFrostingSideTexture, shadeHex,
 } from './textures.js';
 import { buildTopping, buildScatterGeometry, scatterColors, SCATTER_KINDS, stdMat } from './toppings.js';
+import { stepKnock, neighborPush } from './knock.js';
+
+const _tiltAxis = new THREE.Vector3();
 
 function edgeSeed(pid, i) { return (pid * 977 + i * 131 + 17) & 0x7fffffff; }
 
@@ -131,6 +134,10 @@ class CakeModel {
       group: null,
       area: polyArea(polyLocal),
       parent: null,
+      // knife-knock state (slide offset/velocity + topple tilt); weights only ever use `area`
+      kx: 0, kz: 0, kvx: 0, kvz: 0,
+      tilt: 0, tiltVel: 0, tiltAxisX: 0, tiltAxisZ: 0, tiltExtent: 0, tiltLift: 0,
+      tipped: false, knockCooldown: 0,
     };
     piece.group = new THREE.Group();
     piece.group.userData.pieceId = piece.id;
@@ -152,8 +159,13 @@ class CakeModel {
   }
 
   _syncPieceTransform(piece) {
-    piece.group.position.set(piece.cx + piece.dx, 0, piece.cz + piece.dz);
-    piece.group.rotation.y = piece.rotY;
+    const kx = piece.kx || 0, kz = piece.kz || 0;
+    piece.group.position.set(piece.cx + piece.dx + kx, piece.tiltLift || 0, piece.cz + piece.dz + kz);
+    piece.group.rotation.set(0, piece.rotY, 0);
+    if (piece.tilt > 1e-4) {
+      _tiltAxis.set(piece.tiltAxisX || 0, 0, piece.tiltAxisZ || 0);
+      if (_tiltAxis.lengthSq() > 1e-9) piece.group.rotateOnWorldAxis(_tiltAxis.normalize(), piece.tilt);
+    }
   }
 
   _buildPieceGeometry(piece) {
@@ -457,6 +469,11 @@ class CakeModel {
     const crumbSpawns = [];
     const outPieces = [];
     for (const piece of piecesCopy) {
+      // absorb any knife-knock slide into the piece position so the cut line stays accurate
+      if (piece.kx || piece.kz) {
+        piece.cx += piece.kx || 0; piece.cz += piece.kz || 0;
+        piece.kx = 0; piece.kz = 0; piece.kvx = 0; piece.kvz = 0;
+      }
       const lx0 = ax - piece.cx, lz0 = az - piece.cz, lx1 = bx - piece.cx, lz1 = bz - piece.cz;
       if (!segmentCrossesPolygon(piece.poly, lx0, lz0, lx1, lz1)) continue;
       const res = splitPolygonByLine(piece.poly, lx0, lz0, dx, dz, 0.005);
@@ -559,8 +576,11 @@ class CakeModel {
       p.dx += p.vx * dt; p.dz += p.vz * dt;
       p.rotV += (k * (p.restRot - p.rotY) - c * p.rotV) * dt;
       p.rotY += p.rotV * dt;
-      this._syncPieceTransform(p);
+      // knife-knock slide / topple integration (pure, NaN-guarded)
+      stepKnock(p, dt);
     }
+    if (this.pieces.length >= 2) neighborPush(this.pieces);
+    for (const p of this.pieces) this._syncPieceTransform(p);
   }
 
   // absolute polygon in cake-local coords
