@@ -11,6 +11,7 @@
   --sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #e9dfd0; color: var(--ink); font-family: var(--sans); }
 body { position: fixed; inset: 0; overscroll-behavior: none; }
 #app { position: absolute; inset: 0; overflow: hidden;

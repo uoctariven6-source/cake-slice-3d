@@ -197,6 +197,17 @@ export class PlatingSim {
     for (const b of this.bodies) {
       if (b.removed || b.held) continue;
 
+      // NaN / crash guard: a body that somehow blew up is laid back down calmly instead of
+      // poisoning the whole pile or the renderer.
+      if (!Number.isFinite(b.x + b.y + b.z + b.vx + b.vy + b.vz + b.squash) ||
+          !b.q.every(Number.isFinite)) {
+        b.x = bowl.x; b.z = bowl.z; b.y = bowl.floorY;
+        b.vx = 0; b.vy = 0; b.vz = 0; b.w = [0, 0, 0];
+        b.q = qYaw(0); b.squash = Number.isFinite(b.squashRest) ? b.squashRest : 1; b.squashVel = 0;
+        b.resting = true; b.held = false; b.noPileSupport = true;
+        continue;
+      }
+
       // integrate gravity + motion
       if (b.resting) { b.restStreak = (b.restStreak || 0) + dt; } else { b.restStreak = 0; }
       if ((b.restStreak || 0) > 0.5) { b.bounces = 0; }

@@ -145,6 +145,7 @@ class CakeModel {
     const body = new THREE.Mesh(this._buildPieceGeometry(piece), this.mats.list);
     body.castShadow = true; body.receiveShadow = true;
     body.userData.pieceId = piece.id;
+    body.userData.cakeGeo = true; // per-cake geometry: safe (and necessary) to dispose on reset
     piece.body = body;
     piece.group.add(body);
     this._syncPieceTransform(piece);
@@ -443,14 +444,18 @@ class CakeModel {
 
   // -------------------------------------------------------------------------
   // Slice by line from A to B in cake-local coords
+  // opts.quiet: split the shapes but keep both halves in place (gap 0, no kick) so the
+  // caller can ease the separation open over the slow cutting stroke.
   // -------------------------------------------------------------------------
-  slice(ax, az, bx, bz) {
+  slice(ax, az, bx, bz, opts = {}) {
     const dx = bx - ax, dz = bz - az;
     const len = Math.hypot(dx, dz);
-    if (len < 0.05) return { cuts: 0, crumbSpawns: [] };
+    if (len < 0.05) return { cuts: 0, crumbSpawns: [], pieces: [] };
+    const quiet = !!opts.quiet;
     const piecesCopy = this.pieces.slice();
     let cuts = 0;
     const crumbSpawns = [];
+    const outPieces = [];
     for (const piece of piecesCopy) {
       const lx0 = ax - piece.cx, lz0 = az - piece.cz, lx1 = bx - piece.cx, lz1 = bz - piece.cz;
       if (!segmentCrossesPolygon(piece.poly, lx0, lz0, lx1, lz1)) continue;
@@ -478,10 +483,14 @@ class CakeModel {
         // determine which side of line the centroid lies
         const s = dx * (ch.cz - az) - dz * (ch.cx - ax);
         const sign = s >= 0 ? 1 : -1;
-        ch.restX += nx * sign * push; ch.restZ += nz * sign * push;
-        ch.vx += nx * sign * 0.55; ch.vz += nz * sign * 0.55;
-        ch.restRot += (hash1(seed + k * 7) - 0.5) * 0.06;
-        ch.rotV += (hash1(seed + k * 13) - 0.5) * 0.5;
+        ch.sepX = nx * sign * push; ch.sepZ = nz * sign * push;
+        ch.sepRot = (hash1(seed + k * 7) - 0.5) * 0.06;
+        ch.baseRestX = ch.restX; ch.baseRestZ = ch.restZ; ch.baseRestRot = ch.restRot;
+        ch.restX += ch.sepX * (quiet ? 0 : 1); ch.restZ += ch.sepZ * (quiet ? 0 : 1);
+        if (!quiet) { ch.vx += nx * sign * 0.55; ch.vz += nz * sign * 0.55; }
+        ch.restRot += ch.sepRot * (quiet ? 0 : 1);
+        if (!quiet) ch.rotV += (hash1(seed + k * 13) - 0.5) * 0.5;
+        outPieces.push(ch);
       }
       // move decorations
       for (const d of piece.decor) {
@@ -505,7 +514,7 @@ class CakeModel {
       cuts++;
     }
     if (cuts > 0) this.totalCuts += cuts;
-    return { cuts, crumbSpawns };
+    return { cuts, crumbSpawns, pieces: outPieces };
   }
 
   _inheritEdges(subPoly, oldPiece, ax, az, dx, dz, seed) {
@@ -537,11 +546,14 @@ class CakeModel {
     return edges;
   }
 
-  // spring animation of piece drift / wobble
+  // spring animation of piece drift / wobble — soft, slightly under-damped so cut halves
+  // glide apart and settle instead of snapping
   update(dt) {
+    const k = 55, c = 12;
     for (const p of this.pieces) {
-      // spring to rest offsets
-      const k = 90, c = 13;
+      if (!Number.isFinite(p.dx + p.dz + p.vx + p.vz + p.rotY + p.rotV)) {
+        p.dx = p.restX; p.dz = p.restZ; p.vx = 0; p.vz = 0; p.rotY = p.restRot; p.rotV = 0;
+      }
       p.vx += (k * (p.restX - p.dx) - c * p.vx) * dt;
       p.vz += (k * (p.restZ - p.dz) - c * p.vz) * dt;
       p.dx += p.vx * dt; p.dz += p.vz * dt;
@@ -566,7 +578,8 @@ class CakeModel {
   }
 
   dispose() {
-    this.root.traverse((o) => { if (o.geometry && !o.userData.shared) o.geometry.dispose(); });
+    // Only dispose per-cake piece geometries; topping geometries/materials are cached and shared.
+    this.root.traverse((o) => { if (o.isMesh && o.geometry && o.userData && o.userData.cakeGeo) o.geometry.dispose(); });
     for (const t of this.textures) t.dispose();
     for (const m of (this.mats.list || [])) m.dispose();
   }

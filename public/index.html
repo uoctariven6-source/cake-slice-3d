@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <meta name="theme-color" content="#efe6d8" />
 <title>케이크 자르기 · 3D</title>
-<link rel="stylesheet" href="/css/style.css?v=1.0.0" />
+<link rel="stylesheet" href="/css/style.css?v=1.1.0" />
 </head>
 <body>
 <div id="app">
@@ -41,6 +41,10 @@
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
       <span>케이크 완성</span>
     </button>
+    <button id="btnFinish" class="primary-btn" type="button" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+      <span>다 담았어요</span>
+    </button>
   </footer>
 
   <div id="catalogDrawer" class="drawer" hidden>
@@ -58,7 +62,7 @@
   <div id="drawerScrim" class="scrim" hidden></div>
 
   <div id="summarySheet" class="sheet" hidden>
-    <p class="sheet-kicker">접시에 다 담았어요</p>
+    <p class="sheet-kicker">담기 완료</p>
     <p class="sheet-stats" id="summaryStats">잘랐어요 · 조각 6개 · 넘침 1개 · 부서짐 2개</p>
     <button id="btnNext" class="primary-btn wide" type="button">
       <span>다음 케이크</span>
@@ -73,6 +77,6 @@
     </div>
   </div>
 </div>
-<script type="module" src="/js/app.js?v=1.0.0"></script>
+<script type="module" src="/js/app.js?v=1.1.0"></script>
 </body>
 </html>

@@ -9,6 +9,10 @@ import {
   segmentCrossesPolygon, fracturePolygon, mulberry32, ensureCCW,
 } from '../public/js/geom2d.js';
 import { PlatingSim, qYaw } from '../public/js/physics-core.js';
+import {
+  CUT_TIMING, createCut, stepCut, cutPose, cutPart, cutDurations, cutGap, easeInOutCubic,
+} from '../public/js/slicing.js';
+import { StageRegistry } from '../public/js/stage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -239,6 +243,145 @@ await test('deterministic: same seed produces identical final state', () => {
   assert.deepEqual(scenario(), scenario());
 });
 
+console.log('\n[5] Slow slicing stroke state machine (v1.1.0)');
+await test('short drags (< 0.14) are taps → no cut stroke is created', () => {
+  assert.equal(createCut({ ax: 0, az: 0, bx: 0.05, bz: 0, topY: 1.25, boardTop: 0.2 }), null);
+  assert.equal(createCut({ ax: 0, az: 0, bx: NaN, bz: 0, topY: 1.25, boardTop: 0.2 }), null);
+});
+await test('stroke lasts 0.45–0.72s (not an instant snap) across drag speeds', () => {
+  for (const speedK of [0.88, 1.0, 1.15]) {
+    const cut = createCut({ ax: -1.1, az: -0.3, bx: 1.1, bz: 0.35, topY: 1.25, boardTop: 0.2, speedK });
+    assert.ok(cut, 'cut created');
+    assert.ok(cut.totalDur >= 0.45 && cut.totalDur <= 0.72, 'totalDur ' + cut.totalDur);
+    const d = cutDurations(speedK);
+    assert.equal(cut.drawDur, d.drawDur);
+    assert.ok(cut.plungeDur > 0);
+  }
+});
+await test('phases advance draw → plunge → done and never report done early', () => {
+  const cut = createCut({ ax: -1.1, az: 0, bx: 1.1, bz: 0, topY: 1.25, boardTop: 0.2 });
+  assert.equal(cut.phase, 'draw');
+  let guard = 0;
+  while (!cut.done && guard++ < 1000) stepCut(cut, 1 / 120);
+  assert.ok(guard < 1000, 'terminated');
+  assert.equal(cut.phase, 'done');
+  assert.ok(Math.abs(cut.t - cut.totalDur) < 1e-9);
+  assert.ok(cut.totalDur >= 0.45, 'took at least 0.45s');
+  // reconstruct phase order
+  const seen = [];
+  const c2 = createCut({ ax: -1.1, az: 0, bx: 1.1, bz: 0, topY: 1.25, boardTop: 0.2 });
+  for (let i = 0; i < 400 && !c2.done; i++) { stepCut(c2, 1 / 120); if (seen[seen.length - 1] !== c2.phase) seen.push(c2.phase); }
+  assert.deepEqual(seen, ['draw', 'plunge', 'done']);
+  assert.equal(stepCut(c2, 1), 'done'); // stepping a finished cut stays done
+});
+await test('blade presses into the top, sweeps the cut line and ends on the board at B', () => {
+  const topY = 1.25, boardTop = 0.2;
+  const cut = createCut({ ax: -1.2, az: -0.3, bx: 1.2, bz: 0.4, topY, boardTop });
+  const p0 = cutPose(cut);
+  assert.ok(Math.abs(p0.y - (topY + CUT_TIMING.startLift)) < 1e-9, 'starts above the top');
+  assert.ok(Math.abs(p0.x - (-1.2)) < 1e-9 && Math.abs(p0.z - (-0.3)) < 1e-9);
+  let prevY = p0.y, enteredBelowTop = false, maxDev = 0;
+  while (!cut.done) {
+    stepCut(cut, 1 / 240);
+    const pose = cutPose(cut);
+    assert.ok(pose.y <= prevY + 1e-6, 'edge never lifts during the stroke');
+    prevY = pose.y;
+    if (pose.phase === 'draw') {
+      if (pose.y < topY - 0.05) enteredBelowTop = true;
+      const p = cut.t / cut.drawDur;
+      const linear = Math.abs(cut.ax + cut.ux * easeInOutCubic(p) * cut.len);
+      maxDev = Math.max(maxDev, Math.abs(pose.x - (cut.ax + cut.ux * easeInOutCubic(p) * cut.len)));
+    }
+  }
+  assert.ok(enteredBelowTop, 'blade sinks into the cake top');
+  assert.ok(maxDev > 0.01, 'sawing motion deviates from the smooth sweep: ' + maxDev.toFixed(3));
+  const end = cutPose(cut);
+  assert.ok(Math.abs(end.x - 1.2) < 1e-6 && Math.abs(end.z - 0.4) < 1e-6, 'ends at B');
+  assert.ok(Math.abs(end.y - (boardTop + CUT_TIMING.boardClear)) < 1e-6, 'edge on the board: ' + end.y);
+  assert.ok(Math.abs(end.tilt) < 1e-6 && end.phase === 'done');
+});
+await test('split halves part gradually (monotonic 0 → 1) instead of teleporting', () => {
+  const cut = createCut({ ax: -1, az: 0, bx: 1, bz: 0, topY: 1.25, boardTop: 0.2 });
+  assert.equal(cutPart(cut), 0, 'gap closed at the start');
+  let prev = 0;
+  while (!cut.done) {
+    stepCut(cut, 1 / 240);
+    const g = cutPart(cut);
+    assert.ok(g >= prev - 1e-9, 'monotonic gap');
+    assert.ok(g - prev < 0.06, 'per-step gap is eased, not a jump: ' + (g - prev).toFixed(3));
+    prev = g;
+  }
+  assert.ok(Math.abs(cutPart(cut) - 1) < 1e-6, 'fully parted at the end');
+  const gap = cutGap(2.4);
+  assert.ok(gap >= 0.058 && gap <= 0.1, 'separation distance ' + gap);
+});
+
+console.log('\n[6] Stage registry: clean reset with zero leftovers');
+function fakeHolder(meshes) {
+  const h = {
+    parent: { children: [1] }, removed: false,
+    userData: { platingHolder: true },
+    removeFromParent() { this.removed = true; },
+    traverse(fn) { for (const m of meshes) fn(m); },
+    meshes,
+  };
+  return h;
+}
+function fakeMesh(cakeGeo) {
+  const m = { isMesh: true, userData: { cakeGeo }, disposed: 0, geometry: { dispose() { m.disposed++; } } };
+  return m;
+}
+await test('StageRegistry.clear() removes AND disposes every registered holder exactly once', () => {
+  const reg = new StageRegistry();
+  const a1 = fakeMesh(true), a2 = fakeMesh(true), shared = fakeMesh(false);
+  const b1 = fakeMesh(true);
+  const ha = fakeHolder([a1, a2, shared]);
+  const hb = fakeHolder([b1]);
+  reg.add(ha); reg.add(hb);
+  assert.equal(reg.size, 2);
+  const n = reg.clear();
+  assert.equal(n, 2);
+  assert.equal(reg.size, 0);
+  assert.ok(ha.removed && hb.removed, 'both detached from the scene');
+  assert.equal(a1.disposed, 1); assert.equal(a2.disposed, 1); assert.equal(b1.disposed, 1);
+  assert.equal(shared.disposed, 0, 'shared (cached) topping geometry is never disposed');
+  assert.equal(reg.clear(), 0, 'second clear is a no-op');
+  assert.equal(a1.disposed, 1, 'never double-disposed');
+});
+await test('StageRegistry.remove() cleans a single fractured parent while others remain', () => {
+  const reg = new StageRegistry();
+  const m1 = fakeMesh(true), m2 = fakeMesh(true);
+  const h1 = fakeHolder([m1]), h2 = fakeHolder([m2]);
+  reg.add(h1); reg.add(h2);
+  assert.equal(reg.remove(h1), true);
+  assert.equal(h1.removed, true); assert.equal(m1.disposed, 1);
+  assert.equal(reg.size, 1); assert.ok(reg.has(h2)); assert.equal(m2.disposed, 0);
+  assert.equal(reg.remove(h1), false, 'already removed');
+  reg.clear();
+  assert.equal(h2.removed, true); assert.equal(m2.disposed, 1);
+});
+await test('StageRegistry accepts plain disposable objects', () => {
+  const reg = new StageRegistry();
+  let n = 0;
+  reg.add({ dispose() { n++; } });
+  assert.equal(reg.clear(), 1);
+  assert.equal(n, 1);
+  assert.equal(reg.size, 0);
+});
+
+console.log('\n[7] Plating NaN / crash guard');
+await test('a corrupted body (NaN position/velocity) is laid back down and stays finite', () => {
+  const sim = makeSim(21);
+  const b = sim.addBody({ poly: circle(0.3), h: 1, x: 0, y: BOWL.floorY, z: 0 });
+  b.x = NaN; b.vy = Infinity; b.q = [NaN, 0, 0, 1];
+  run(sim, 0.2);
+  assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z), 'finite position');
+  assert.ok(Number.isFinite(b.vx + b.vy + b.vz), 'finite velocity');
+  assert.ok(b.q.every(Number.isFinite), 'finite quaternion');
+  assert.ok(b.resting, 'settled calmly');
+  assert.ok(Number.isFinite(sim.summary().spilled));
+});
+
 console.log('\n[4] Server API (memory fallback + no-cache headers)');
 const PORT = 4100 + Math.floor(Math.random() * 400);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -246,9 +389,9 @@ const srv = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...proces
 srv.stdout.on('data', () => {}); srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
 for (let i = 0; i < 60; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch (_) {} await new Promise((r) => setTimeout(r, 150)); }
 
-await test('GET /api/health returns ok, version 1.0.0', async () => {
+await test('GET /api/health returns ok, version 1.1.0', async () => {
   const r = await fetch(BASE + '/api/health'); const j = await r.json();
-  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.0.0');
+  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.1.0');
   assert.ok('connected' in j.db);
 });
 await test('POST /api/finish records session + gallery, GET /api/stats aggregates', async () => {
@@ -270,8 +413,19 @@ await test('static assets served with Cache-Control: no-cache and ?v= query in i
     assert.equal(r.status, 200, p);
     const cc = r.headers.get('cache-control') || '';
     assert.ok(cc.includes('no-cache'), p + ' cache-control=' + cc);
-    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.0.0')); assert.ok(html.includes('/js/app.js?v=1.0.0')); }
+    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.1.0')); assert.ok(html.includes('/js/app.js?v=1.1.0')); }
   }
+});
+await test('index.html has the dedicated 「다 담았어요」 button (hidden until plating) and no auto-popup trigger', async () => {
+  const html = await (await fetch(BASE + '/')).text();
+  assert.ok(html.includes('id="btnFinish"'), 'btnFinish exists');
+  assert.ok(/<button id="btnFinish"[^>]*\bhidden\b/.test(html), 'btnFinish hidden until plating');
+  assert.ok(html.includes('다 담았어요'), 'dedicated done button label');
+  assert.ok(!html.includes('접시에 다 담았어요'), 'old automatic popup kicker removed');
+});
+await test('package.json version bumped to 1.1.0', async () => {
+  const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '1.1.0');
 });
 await test('index.html contains no unicode emoji in buttons (inline SVG only)', async () => {
   const html = await (await fetch(BASE + '/')).text();

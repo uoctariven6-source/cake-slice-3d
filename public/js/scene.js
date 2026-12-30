@@ -13,7 +13,9 @@ export const BOWL = {
   baseY: BOARD_TOP,
 };
 
-export function buildEnvironment(renderer, scene) {
+// Procedural studio softbox environment (PMREM) — kept separate from the lights so it can be
+// rebuilt if the WebGL context is ever lost and restored.
+export function buildStudioEnvironment(renderer) {
   // ---- studio / warm café softbox environment for reflections
   const pmrem = new THREE.PMREMGenerator(renderer);
   const env = new THREE.Scene();
@@ -39,9 +41,14 @@ export function buildEnvironment(renderer, scene) {
   addBox(2.4, 3.0, '#ffd9a8', 3.0, [-8, 2.4, 1], [0, Math.PI / 2, 0]);
   addBox(1.8, 2.4, '#ffe9d0', 2.4, [8.2, 2.2, -1], [0, -Math.PI / 2, 0]);
   const envTex = pmrem.fromScene(env, 0.035).texture;
+  pmrem.dispose();
+  return envTex;
+}
+
+export function buildEnvironment(renderer, scene) {
+  const envTex = buildStudioEnvironment(renderer);
   scene.environment = envTex;
   scene.environmentIntensity = 0.4;
-  pmrem.dispose();
 
   // ---- lights
   const hemi = new THREE.HemisphereLight(0xfff5e6, 0x8a6a4e, 0.42);
