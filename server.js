@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { makePool, initDb, recordFinish, getStats } from './lib/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '1.2.0';
+export const VERSION = '1.2.1';
 export const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));

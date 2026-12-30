@@ -49,7 +49,11 @@ const DEFAULTS = {
   board: { hw: 2.6, hd: 2.0 },
   marbleY: 0.0,
   restitution: 0.16,
-  breakSpeed: 6.5,       // impact speed that fractures a piece
+  // v1.2.1: fracture thresholds raised dramatically — ordinary drops from the tap / drag-release
+  // height onto the pan, a pile or the board land softly (squash + crumbs) and NEVER fracture.
+  // Only an extreme-velocity drop (flung hard from high up) or a very hard hit on the rim edge breaks.
+  breakSpeed: 10.5,      // impact speed that fractures a piece (was 6.5)
+  rimBreakFactor: 0.9,   // rim/pile-edge landings fracture above breakSpeed * this (was 0.76)
   breakArea: 0.075,      // minimum piece area to fracture
   maxBodies: 80,
   seed: 1337,
@@ -192,6 +196,7 @@ export class PlatingSim {
     dt = Math.min(dt, 1 / 45);
     this.time += dt;
     const { gravity, bowl, tableY, restitution, breakSpeed } = this.opt;
+    const rimBreakFactor = Number.isFinite(this.opt.rimBreakFactor) ? this.opt.rimBreakFactor : 0.9;
     const ev = [];
 
     for (const b of this.bodies) {
@@ -214,7 +219,7 @@ export class PlatingSim {
       if ((b.restStreak || 0) > 1.2) { b.airT = 0; } else b.airT = (b.airT || 0) + dt;
       if (!b.resting) {
         b.vy -= gravity * dt;
-        if (b.vy < -9) b.vy = -9;
+        if (b.vy < -16) b.vy = -16; // v1.2.1: higher terminal speed so extreme-velocity breaks stay possible
         if (b.vx > 3) b.vx = 3; if (b.vx < -3) b.vx = -3;
         if (b.vz > 3) b.vz = 3; if (b.vz < -3) b.vz = -3;
         for (let k = 0; k < 3; k++) { if (b.w[k] > 12) b.w[k] = 12; if (b.w[k] < -12) b.w[k] = -12; }
@@ -282,8 +287,8 @@ export class PlatingSim {
           const yBefore = b.y;
           b.y = support;
           const rimEdge = (surface === 'rim') || (supportBody && (Math.hypot(supportBody.x - bowl.x, supportBody.z - bowl.z) > bowl.innerR - 0.28));
-          // fracture on hard impact (also rim-edge landings)
-          if ((speed > breakSpeed || (rimEdge && speed > breakSpeed * 0.76)) && b.area > this.opt.breakArea && !b.fromFracture) {
+          // fracture only on extreme-velocity impact (rim/pile-edge slightly softer, but still extreme)
+          if ((speed > breakSpeed || (rimEdge && speed > breakSpeed * rimBreakFactor)) && b.area > this.opt.breakArea && !b.fromFracture) {
             const kids = this.fracture(b, speed);
             if (kids && kids.length) continue;
             b.y = support; b.vy = 0; b.resting = true; b.vx = 0; b.vz = 0;

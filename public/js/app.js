@@ -19,7 +19,6 @@ import {
   randomTargetN, isValidTarget, computePieceWeights, computeAccuracy, formatGrams, formatPct,
 } from './scale.js';
 import { AIM, screenDirToGround, anchoredDir, computeAim } from './aim.js';
-import { KNOCK, bladeTouches, applyKnock } from './knock.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('gl');
@@ -567,39 +566,12 @@ function updateAim(e, p) {
   }
 }
 
-// Swinging the blade across already-cut slices knocks them: slow → slide, fast → topple.
+// v1.2.1: knife-swipe knock is DISABLED. Swinging the blade near/over already-cut slices never
+// slides, shifts, pushes or topples them — cut pieces stay firmly planted where they were cut
+// (only the tiny gentle separation gap from the cut itself remains).
 function applyBladeSwipe(px, pz, vx, vz, dt) {
   state.swipeCalls = (state.swipeCalls || 0) + 1;
-  if (!state.cake || state.cake.pieces.length < 2 || state.cutAnim || state.rotateMode) return;
-  const v = Math.hypot(vx, vz);
-  if (!Number.isFinite(v) || v < KNOCK.hitMinSpeed) return;
-  const dx = vx / v, dz = vz / v;
-  // sample points along the blade edge (local +X follows knife yaw)
-  const bx = Math.cos(state.knifeYaw), bz = -Math.sin(state.knifeYaw);
-  const samples = [-0.3, 0.05, 0.42];
-  const pieces = state.cake.pieces;
-  const polys = cakePolygons();
-  for (let i = 0; i < pieces.length; i++) {
-    const p = pieces[i];
-    const poly = polys[i];
-    let touched = false;
-    for (const s of samples) {
-      if (bladeTouches(poly, px + bx * s, pz + bz * s, KNOCK.bladeRadius)) { touched = true; break; }
-    }
-    if (!touched) continue;
-    const cx = p.cx + (p.dx || 0) + (p.kx || 0), cz = p.cz + (p.dz || 0) + (p.kz || 0);
-    if ((cx - px) * dx + (cz - pz) * dz < -0.12) continue; // blade is moving away from the slice
-    const out = applyKnock(p, dx, dz, Math.min(12, v), p.poly);
-    if (out === 'tip') {
-      state.knockTipped = (state.knockTipped || 0) + 1; state.lastKnock = 'tip';
-      audio.dropCake(0.85); audio.tapWood(0.35);
-      crumbBurst(cx, cakeTop() + 0.08, cz, 9, 0.9, 0.8);
-    } else if (out === 'slide') {
-      state.knockSlides = (state.knockSlides || 0) + 1; state.lastKnock = 'slide';
-      audio.dropCake(0.3);
-      crumbBurst(cx, cakeTop() - 0.02, cz, 3, 0.5, 0.4);
-    }
-  }
+  return 'none';
 }
 
 function spawnCrumb(x, y, z, vx, vy, vz, color, size) {
@@ -658,18 +630,10 @@ function onPointerMove(e) {
       drag.moved += stepD;
       drag.lx = p.x; drag.lz = p.z; drag.cx = p.x; drag.cz = p.z;
       updateAim(e, p);
-      // knife-swipe knock: measured per pointer event (frame-rate independent) — a slow touch
-      // slides an already-cut slice, a fast swipe topples it
+      // v1.2.1: knife-swipe knock removed — pointer motion during slicing never applies an impulse
+      // to cut pieces (they stay put; see applyBladeSwipe / knock.js KNOCK.enabled=false)
       if (state.cake.pieces.length >= 2 && !state.rotateMode) {
-        const nowT = performance.now();
-        if (drag.lastMoveT) {
-          const dtm = (nowT - drag.lastMoveT) / 1000;
-          if (dtm > 0.003) {
-            const vx = (p.x - drag.lastMoveX) / dtm, vz = (p.z - drag.lastMoveZ) / dtm;
-            applyBladeSwipe(p.x, p.z, vx, vz, Math.min(0.05, dtm));
-          }
-        }
-        drag.lastMoveT = nowT; drag.lastMoveX = p.x; drag.lastMoveZ = p.z;
+        state.swipeCalls = (state.swipeCalls || 0) + 1;
       }
       // live audio based on pointer speed
       const sp = stepD / Math.max(0.008, 1 / 60);
@@ -789,7 +753,7 @@ function startPlating() {
 
   const sim = new PlatingSim({
     bowl: { x: BOWL.x, z: BOWL.z, innerR: BOWL.innerR, outerR: BOWL.outerR, rimTop: BOWL.rimTop, floorY: BOWL.floorY },
-    tableY: BOARD_TOP, gravity: 15, breakSpeed: 3.8, seed: 1000 + state.cakeIndex,
+    tableY: BOARD_TOP, gravity: 15, breakSpeed: 10.5, rimBreakFactor: 0.9, seed: 1000 + state.cakeIndex,
   });
   state.sim = sim;
   const pieces = cake.pieces.slice();
@@ -1328,22 +1292,8 @@ window.__CAKE__ = {
       scaleVisible: scaleUnit.group.visible,
     }),
     getKnock: () => ({ tipped: state.knockTipped || 0, slides: state.knockSlides || 0, last: state.lastKnock || null, calls: state.swipeCalls || 0 }),
-    // test helper: give the blade a knock impulse on the nearest slice at board point (x,z)
-    knockAt: (x, z, dx, dz, speed) => {
-      if (!state.cake) return 'none';
-      const polys = cakePolygons(); let best = -1, bd = Infinity;
-      state.cake.pieces.forEach((p, i) => {
-        if (!bladeTouches(polys[i], x, z, KNOCK.bladeRadius)) return;
-        const d = Math.hypot(p.cx + p.kx - x, p.cz + p.kz - z);
-        if (d < bd) { bd = d; best = i; }
-      });
-      if (best < 0) return 'none';
-      const out = applyKnock(state.cake.pieces[best], dx, dz, speed, state.cake.pieces[best].poly);
-      if (out === 'tip') state.knockTipped = (state.knockTipped || 0) + 1;
-      if (out === 'slide') state.knockSlides = (state.knockSlides || 0) + 1;
-      state.lastKnock = out;
-      return out;
-    },
+    // v1.2.1: knife knock is disabled — the test helper never moves a slice any more.
+    knockAt: () => 'none',
     sliceWorld: (ax, az, bx, bz) => state.cake.slice(ax, az, bx, bz),
     screenPointOnPlane: (sx, sy, y) => {
       ndc.x = sx; ndc.y = sy; raycaster.setFromCamera(ndc, camera);

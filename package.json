@@ -1,6 +1,6 @@
 {
   "name": "cake-slice-3d",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "3D 케이크 자르기 — 50종 케이크 · 불규칙 폴리곤 슬라이싱 · n등분 디지털 저울 · 절차적 사운드",
   "type": "module",
   "main": "server.js",

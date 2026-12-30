@@ -236,6 +236,37 @@ await test('a full sliced cake (8 pieces) dropped in overflows the rim — spill
     assert.ok(d < BOWL.innerR || Math.abs(b.y - 0.2) < 0.06 || d < BOWL.outerR + 0.3, 'beyond rim should land on table y=' + b.y.toFixed(2) + ' d=' + d.toFixed(2));
   }
 });
+// v1.2.1: shipped plating thresholds (gravity 15, breakSpeed 10.5, rimBreakFactor 0.9 as in app.js)
+function makeAppSim(seed = 1) { return new PlatingSim({ bowl: BOWL, tableY: 0.2, gravity: 15, breakSpeed: 10.5, rimBreakFactor: 0.9, seed }); }
+await test('v1.2.1: normal drops (tap auto-drop & drag-release heights) onto pan, rim, pile or board do NOT fracture', () => {
+  const sim = makeAppSim(21);
+  // tap auto-drop height (rimTop+0.36) onto the pan floor
+  sim.addBody({ poly: circle(0.42), h: 1, x: 0.05, y: BOWL.rimTop + 0.36, z: 0.05, vy: -1.2 });
+  // drag-release height (rimTop+0.8) onto the pan floor
+  sim.addBody({ poly: circle(0.42), h: 1, x: -0.35, y: BOWL.rimTop + 0.8, z: 0.2 });
+  // drag-release onto the rim band
+  sim.addBody({ poly: circle(0.3), h: 1, x: BOWL.innerR + 0.06, y: BOWL.rimTop + 0.8, z: 0 });
+  // release from the highest drag hover onto the pile / board outside the pan
+  sim.addBody({ poly: circle(0.4), h: 1, x: 0.22, y: BOWL.rimTop + 1.9, z: -0.1 });
+  sim.addBody({ poly: circle(0.4), h: 1, x: 1.9, y: BOWL.rimTop + 1.9, z: 0.3 });
+  const evs = run(sim, 4.0);
+  assert.equal(sim.stats.broken, 0, 'no fracture on ordinary drops (broken=' + sim.stats.broken + ')');
+  assert.ok(!evs.some((e) => e.type === 'fracture'), 'no fracture event');
+  assert.ok(evs.filter((e) => e.type === 'impact').length >= 4, 'landings still register impact events');
+  assert.ok(sim.bodies.some((b) => b.squashRest < 0.98), 'gentle landing squash still happens');
+  assert.ok(sim.bodies.every((b) => b.resting), 'everything settles');
+});
+await test('v1.2.1: only an extreme-velocity drop fractures (default thresholds breakSpeed 10.5 / rim 0.9)', () => {
+  const sim = makeAppSim(22);
+  sim.addBody({ poly: circle(0.5), h: 1, x: 0.1, y: BOWL.rimTop + 9, z: 0 });
+  const evs = run(sim, 3.0);
+  assert.ok(sim.stats.broken >= 1, 'extreme drop fractures (broken=' + sim.stats.broken + ')');
+  assert.ok(evs.some((e) => e.type === 'fracture'), 'fracture event');
+  // and the shared DEFAULTS are raised as well
+  const dsim = new PlatingSim({ bowl: BOWL, tableY: 0.2 });
+  assert.ok(dsim.opt.breakSpeed >= 10, 'default breakSpeed raised: ' + dsim.opt.breakSpeed);
+  assert.ok(dsim.opt.rimBreakFactor >= 0.85, 'default rimBreakFactor raised: ' + dsim.opt.rimBreakFactor);
+});
 await test('deterministic: same seed produces identical final state', () => {
   function scenario() {
     const sim = makeSim(77);
@@ -524,68 +555,57 @@ await test('aim against several cut pieces spans every piece; a line missing the
   assert.ok(AIM.deadZonePx <= 10);
 });
 
-console.log('\n[10] Knife-swipe knock physics (v1.2.0)');
+console.log('\n[10] Knife-swipe knock DISABLED — slices stay planted (v1.2.1)');
 function makePiece(area, cx = 0, cz = 0) {
   return {
     cx, cz, dx: 0, dz: 0, area, poly: makeBasePolygon('round', { radius: Math.sqrt(area / Math.PI) }), decor: [],
     kx: 0, kz: 0, kvx: 0, kvz: 0, tilt: 0, tiltVel: 0, tiltExtent: 0, tiltLift: 0, tipped: false, knockCooldown: 0,
   };
 }
-await test('slow blade touch pushes (slides) a slice; a fast swipe topples it', () => {
+await test('v1.2.1: KNOCK is disabled — slow touch or fast swipe NEVER slides or topples a slice', () => {
+  assert.equal(KNOCK.enabled, false, 'knock disabled');
+  // the pure outcome helper still classifies speeds, but applyKnock refuses to act
   assert.equal(knockOutcome(0.8, 0.4), 'none');
   assert.equal(knockOutcome(0.8, 1.2), 'slide');
   assert.equal(knockOutcome(0.8, 5.0), 'tip');
-  const slow = makePiece(0.8);
-  assert.equal(applyKnock(slow, 1, 0, 1.2, slow.poly), 'slide');
-  assert.ok(slow.kvx > 0.2 && slow.tilt === 0, 'slides without tipping');
-  for (let i = 0; i < 60; i++) stepKnock(slow, 1 / 60);
-  assert.ok(slow.kx > 0.05, 'slice moved along the swipe: ' + slow.kx.toFixed(3));
-  assert.equal(slow.tilt, 0); assert.equal(slow.tiltLift, 0);
-  const fast = makePiece(0.8);
-  assert.equal(applyKnock(fast, 0, 1, 5.0, fast.poly), 'tip');
-  assert.equal(fast.tipped, true);
-  for (let i = 0; i < 120; i++) stepKnock(fast, 1 / 60);
-  assert.ok(fast.tilt > 1.4 && fast.tilt <= KNOCK.maxTilt + 1e-9, 'toppled to ~87°: ' + fast.tilt.toFixed(3));
-  assert.ok(fast.tiltLift > 0.05, 'pivots up on its edge: ' + fast.tiltLift.toFixed(3));
-  assert.ok(fast.kz > 0.02, 'also nudged forward');
+  assert.ok(tipThreshold(0.15) < tipThreshold(1.2));
+  for (const sp of [0.4, 1.2, 2.0, 5.0, 12]) {
+    const p = makePiece(0.8);
+    assert.equal(applyKnock(p, 1, 0, sp, p.poly), 'none', 'speed ' + sp + ' ignored');
+    assert.equal(p.kvx, 0); assert.equal(p.kvz, 0); assert.equal(p.tilt, 0); assert.equal(p.tipped, false);
+    for (let i = 0; i < 120; i++) stepKnock(p, 1 / 60);
+    assert.equal(p.kx, 0, 'no slide'); assert.equal(p.kz, 0, 'no slide');
+    assert.equal(p.tilt, 0, 'no topple'); assert.equal(p.tiltLift, 0, 'stays flat on the board');
+  }
 });
-await test('narrow/small slices tip more easily than large ones', () => {
-  assert.ok(tipThreshold(0.15) < tipThreshold(0.5) && tipThreshold(0.5) < tipThreshold(1.2));
-  const narrow = makePiece(0.15), big = makePiece(1.2);
-  assert.equal(applyKnock(narrow, 1, 0, 2.0, narrow.poly), 'tip');
-  assert.equal(applyKnock(big, 1, 0, 2.0, big.poly), 'slide');
-});
-await test('a slice already on its side only slides further and cooldown rate-limits hits', () => {
-  const p = makePiece(0.4);
-  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'tip');
-  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'none', 'cooldown blocks an immediate repeat');
-  p.knockCooldown = 0;
-  const v0 = p.kvx;
-  assert.equal(applyKnock(p, 1, 0, 6, p.poly), 'slide');
-  assert.ok(p.kvx > v0);
-});
-await test('knock integration is NaN-safe and tipping/sliding never changes polygon area or scale weight', () => {
+await test('v1.2.1: residual knock state is cleared and neighbours are never pushed', () => {
   const p = makePiece(0.6);
-  p.kvx = NaN; p.tilt = NaN; p.tiltVel = Infinity; p.kx = undefined;
+  p.kx = 0.4; p.kz = -0.2; p.kvx = 2; p.kvz = 1; p.tilt = 1.2; p.tiltVel = 3; p.tipped = true;
   stepKnock(p, 1 / 60);
-  assert.ok(Number.isFinite(p.kx + p.kz + p.kvx + p.kvz + p.tilt + p.tiltLift), 'finite after NaN input');
-  const recipe = CAKES[0];
-  const before = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
-  applyKnock(p, 1, 0, 6, p.poly);
-  for (let i = 0; i < 120; i++) stepKnock(p, 1 / 60);
-  const after = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
-  assert.equal(after, before, 'weight identical after tipping');
-  assert.ok(p.tilt > 1.4 && Number.isFinite(p.tiltLift));
-  // neighbour nudge
+  assert.equal(p.kx, 0); assert.equal(p.kz, 0); assert.equal(p.kvx, 0); assert.equal(p.kvz, 0);
+  assert.equal(p.tilt, 0); assert.equal(p.tiltLift, 0); assert.equal(p.tipped, false);
+  // even with an injected velocity, neighbourPush must not nudge anyone
   const a = makePiece(0.5, 0, 0), b = makePiece(0.5, 0.55, 0);
   a.kvx = 1.5;
   neighborPush([a, b]);
-  assert.ok(b.kvx > 0 && a.kvx < 1.5, 'neighbour nudged: ' + b.kvx.toFixed(3));
-  // blade contact test
+  assert.equal(b.kvx, 0, 'neighbour untouched'); assert.equal(a.kvx, 1.5); assert.equal(b.kx, 0); assert.equal(a.kx, 0);
+  // geometry helper still valid; weights use polygon area only
   const square = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
   assert.equal(bladeTouches(square, 0, 0, 0.18), true);
   assert.equal(bladeTouches(square, 0.62, 0, 0.18), true);
   assert.equal(bladeTouches(square, 0.9, 0, 0.18), false);
+  const recipe = CAKES[0];
+  const before = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
+  for (let i = 0; i < 120; i++) stepKnock(p, 1 / 60);
+  const after = computePieceWeights([{ area: p.area, decor: [] }], recipe).pieceWeights[0];
+  assert.equal(after, before, 'weight unchanged');
+});
+await test('v1.2.1: app.js slicing stage applies no knock impulse (no applyKnock, breakSpeed 10.5)', async () => {
+  const appSrc = await (await import('node:fs/promises')).readFile(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(!appSrc.includes('applyKnock'), 'app.js never calls applyKnock');
+  assert.ok(!/from '\.\/knock\.js'/.test(appSrc), 'app.js does not import the knock impulse module');
+  assert.ok(appSrc.includes('breakSpeed: 10.5'), 'plating sim uses the raised fracture threshold');
+  assert.ok(appSrc.includes("knockAt: () => 'none'"), 'test helper knockAt is a no-op');
 });
 
 console.log('\n[4] Server API (memory fallback + no-cache headers)');
@@ -595,9 +615,9 @@ const srv = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...proces
 srv.stdout.on('data', () => {}); srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
 for (let i = 0; i < 60; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch (_) {} await new Promise((r) => setTimeout(r, 150)); }
 
-await test('GET /api/health returns ok, version 1.2.0', async () => {
+await test('GET /api/health returns ok, version 1.2.1', async () => {
   const r = await fetch(BASE + '/api/health'); const j = await r.json();
-  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.2.0');
+  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.2.1');
   assert.ok('connected' in j.db);
 });
 await test('POST /api/finish records session + gallery (old payload still works), GET /api/stats aggregates', async () => {
@@ -630,7 +650,7 @@ await test('static assets served with Cache-Control: no-cache and ?v= query in i
     assert.equal(r.status, 200, p);
     const cc = r.headers.get('cache-control') || '';
     assert.ok(cc.includes('no-cache'), p + ' cache-control=' + cc);
-    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.2.0')); assert.ok(html.includes('/js/app.js?v=1.2.0')); }
+    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.2.1')); assert.ok(html.includes('/js/app.js?v=1.2.1')); }
   }
 });
 await test('index.html has the dedicated 「다 올렸어요」 button (hidden until weighing) and no auto-popup trigger', async () => {
@@ -650,9 +670,9 @@ await test('index.html has the mission bar, viewpoint bar (비스듬히/위에�
   // no manual n picker (random mission target)
   assert.ok(!/id="targetPicker"/.test(html));
 });
-await test('package.json version bumped to 1.2.0', async () => {
+await test('package.json version bumped to 1.2.1', async () => {
   const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.2.0');
+  assert.equal(pkg.version, '1.2.1');
 });
 await test('index.html contains no unicode emoji in buttons (inline SVG only)', async () => {
   const html = await (await fetch(BASE + '/')).text();

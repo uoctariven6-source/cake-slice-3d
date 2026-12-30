@@ -1,5 +1,10 @@
 // Knife-swipe knock physics for cut slices (pure functions — no THREE, no DOM).
 //
+// v1.2.1: DISABLED (KNOCK.enabled = false). applyKnock() refuses every impulse, stepKnock()
+// clears residual slide/topple state, and neighborPush() is a no-op — cut pieces stay firmly
+// planted where they were cut. The helpers below are kept so the behaviour could be re-enabled
+// behind the single flag if ever wanted.
+//
 // When the blade is swung across an already-cut slice on the board (pieces.length >= 2, outside a
 // locked cut stroke):
 //   • a gentle / slow hit  → the slice SLIDES along the swipe direction with board friction
@@ -10,6 +15,9 @@
 import { pointInPoly, closestPointOnPolygon } from './geom2d.js';
 
 export const KNOCK = Object.freeze({
+  // v1.2.1: knife-swipe knock is disabled — cut slices stay firmly planted where they were cut
+  // (no sliding, shifting, pushing or toppling when the blade moves near them).
+  enabled: false,
   hitMinSpeed: 0.8,          // blade speed (world units/s) that starts pushing a slice
   slideFactor: 0.55,         // slide speed gained per unit of blade speed
   slideMax: 2.4,
@@ -48,6 +56,7 @@ export function bladeTouches(poly, x, z, radius = KNOCK.bladeRadius) {
 // Apply one blade impulse to a piece (mutates its knock state). (dx, dz) = unit swipe direction.
 // `poly` is the piece-local polygon (centred on its centroid) — used to measure the topple pivot.
 export function applyKnock(piece, dx, dz, speed, poly = null) {
+  if (!KNOCK.enabled) return 'none'; // v1.2.1: knock disabled
   if (!piece) return 'none';
   if ((piece.knockCooldown || 0) > 0) return 'none';
   if (!Number.isFinite(dx) || !Number.isFinite(dz) || !Number.isFinite(speed)) return 'none';
@@ -86,6 +95,13 @@ export function applyKnock(piece, dx, dz, speed, poly = null) {
 // Integrate slide (board friction) + topple (gravity-eased tilt to ~87°) with a NaN guard.
 export function stepKnock(piece, dt) {
   if (!piece) return;
+  if (!KNOCK.enabled) {
+    // v1.2.1: no knock motion — clear any residual slide/topple state so pieces sit still.
+    piece.kx = 0; piece.kz = 0; piece.kvx = 0; piece.kvz = 0;
+    piece.tilt = 0; piece.tiltVel = 0; piece.tiltLift = 0; piece.tipped = false;
+    piece.knockCooldown = 0;
+    return;
+  }
   dt = Number.isFinite(dt) ? Math.max(0, Math.min(0.05, dt)) : 0;
   if ((piece.knockCooldown || 0) > 0) piece.knockCooldown = Math.max(0, piece.knockCooldown - dt);
 
@@ -120,6 +136,7 @@ export function stepKnock(piece, dt) {
 
 // Simple circle push: a sliding slice transfers part of its closing speed to neighbours it bumps.
 export function neighborPush(pieces) {
+  if (!KNOCK.enabled) return; // v1.2.1: no neighbour nudging from blade knock
   const n = pieces.length;
   if (n < 2) return;
   const px = pieces.map((p) => (p.cx || 0) + (p.dx || 0) + (p.kx || 0));
