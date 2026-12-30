@@ -59,6 +59,7 @@
 ```bash
 npm test        # 단위 + API 테스트 (node test/unit.mjs) — DOM 없이 실행
 npm run e2e     # Playwright E2E (모바일 390×844 · 데스크톱 1440×900) + 스크린샷
+CAKE_NEON_DATABASE_URL=... DB_DRIVER=neon node test/db-neon.mjs   # Neon 격리 스키마 DB 테스트(생성 후 삭제)
 ```
 - `npm test`: 50종 카탈로그, 폴리곤 분할(면적 보존·비대칭·얇은 조각·기울어진 절단), 절단면 노이즈, 물리(접시 안 착지·스쿼시·테두리 충돌 분열·접시 밖 낙하·한 케이크 가득 담기 시 넘침), API/헤더.
 - `npm run e2e`: 실제 포인터 드래그로 불규칙 절단 → 완성 → 조각 드롭/탭 담기 → 요약·다음 케이크·기록·카탈로그 선택까지 확인하고 `/workspace/downloads/cake-slice-3d-*.png` 스크린샷을 남깁니다. (E2E는 환경별 Playwright 경로를 `PW_MODULE`·`CHROME_BIN`·`SYSROOT_LIB` 환경변수로 덮어쓸 수 있습니다.)
