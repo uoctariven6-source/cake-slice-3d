@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#efe6d8" />
+<title>케이크 자르기 · 3D</title>
+<link rel="stylesheet" href="/css/style.css?v=1.0.0" />
+</head>
+<body>
+<div id="app">
+  <canvas id="gl" aria-label="3D 케이크 자르기 무대"></canvas>
+
+  <header class="topbar">
+    <div class="cake-title">
+      <span class="cake-no" id="cakeNo">01</span>
+      <div class="cake-title-text">
+        <h1 id="cakeName">딸기 생크림</h1>
+        <p id="cakeTags">생크림 · 딸기</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btnRotate" class="icon-btn" type="button" aria-label="시점 회전" title="시점 회전">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4.5h-4.5"/></svg>
+      </button>
+      <button id="btnMute" class="icon-btn" type="button" aria-label="소리 끄기" title="소리">
+        <svg id="icoSoundOn" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.2L12 5.5v13l-4.8-4H4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6"/><path d="M18 6.5a7.6 7.6 0 0 1 0 11"/></svg>
+        <svg id="icoSoundOff" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" style="display:none"><path d="M4 9.5h3.2L12 5.5v13l-4.8-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="hint" class="hint">케이크 위를 그어 자르세요</div>
+
+  <footer class="bottombar">
+    <button id="btnCatalog" class="ghost-btn" type="button">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg>
+      <span>케이크 고르기</span>
+    </button>
+    <button id="btnDone" class="primary-btn" type="button" disabled>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+      <span>케이크 완성</span>
+    </button>
+  </footer>
+
+  <div id="catalogDrawer" class="drawer" hidden>
+    <div class="drawer-head">
+      <div>
+        <h2>케이크 고르기</h2>
+        <p>50가지 케이크</p>
+      </div>
+      <button id="btnCloseCatalog" class="icon-btn" type="button" aria-label="닫기">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div id="catalogGrid" class="catalog-grid"></div>
+  </div>
+  <div id="drawerScrim" class="scrim" hidden></div>
+
+  <div id="summarySheet" class="sheet" hidden>
+    <p class="sheet-kicker">접시에 다 담았어요</p>
+    <p class="sheet-stats" id="summaryStats">잘랐어요 · 조각 6개 · 넘침 1개 · 부서짐 2개</p>
+    <button id="btnNext" class="primary-btn wide" type="button">
+      <span>다음 케이크</span>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+    </button>
+  </div>
+
+  <div id="loading" class="loading">
+    <div class="loading-inner">
+      <div class="loading-ring"></div>
+      <p>케이크 준비 중</p>
+    </div>
+  </div>
+</div>
+<script type="module" src="/js/app.js?v=1.0.0"></script>
+</body>
+</html>
