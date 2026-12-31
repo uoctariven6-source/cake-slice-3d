@@ -9,15 +9,31 @@ import {
 
 export const BOARD_TOP = 0.2;
 export const BOARD = { w: 5.2, d: 4.0, thick: 0.2 };
-// Weighing zone of the digital scale pan (the plating physics rests pieces on this flat disc).
-export const BOWL = {
-  x: 0, z: 0,
-  innerR: 1.1, outerR: 1.2,
-  rimTop: BOARD_TOP + 0.275,
-  floorY: BOARD_TOP + 0.275,
-  baseY: BOARD_TOP,
-  bodyH: 0.215, bodyHW: 1.24, bodyHD: 1.27,   // matte scale body half-extents
+
+// ---------------------------------------------------------------------------
+// v1.3.0 — THREE compact digital scales laid side by side across the board.
+// Each scale has its own round brushed-steel pan; the plating physics rests pieces on
+// these flat discs and the 3 totals are compared against totalWeight / 3.
+export const SCALE_BODY = {
+  hw: 0.62, hd: 0.70, h: 0.15,      // matte ceramic body half-width, half-depth, height
+  panInnerR: 0.52, panOuterR: 0.59, // flat weighing disc radius / outer rim radius
+  panFloorLift: 0.192,              // pan floor height above the board top
 };
+const SCALE_XS = [-1.52, 0, 1.52];
+const SCALE_GROUP_Z = 0.16;   // scale body centre (board z)
+const PAN_LOCAL_Z = -0.10;    // pan sits toward the back so the LCD console has a clear front deck
+export const PANS = SCALE_XS.map((x, i) => ({
+  index: i, label: String(i + 1), name: `저울 ${i + 1}`,
+  x, z: SCALE_GROUP_Z + PAN_LOCAL_Z, groupZ: SCALE_GROUP_Z,
+  innerR: SCALE_BODY.panInnerR, outerR: SCALE_BODY.panOuterR,
+  rimTop: BOARD_TOP + SCALE_BODY.panFloorLift,
+  floorY: BOARD_TOP + SCALE_BODY.panFloorLift,
+  baseY: BOARD_TOP,
+  bodyH: SCALE_BODY.h, bodyHW: SCALE_BODY.hw, bodyHD: SCALE_BODY.hd,
+}));
+export const PAN_COUNT = PANS.length;
+// legacy single-pan alias (kept so older helpers never crash if they reach for BOWL)
+export const BOWL = PANS[0];
 
 // Procedural studio softbox environment (PMREM) — kept separate from the lights so it can be
 // rebuilt if the WebGL context is ever lost and restored.
@@ -157,23 +173,36 @@ function roundedRectShape(w, d, r) {
 }
 
 // ---------------------------------------------------------------------------
-// 3D digital bakery scale: converted to plating/weighing stage.
+// v1.3.0 — compact 3D digital bakery scale (one of three, side by side):
 //   • rounded matte cream body (speckled ceramic glaze)
 //   • circular brushed-stainless weighing platform (the physics "pan")
-//   • angled dark console with a live canvas LCD that shows the total grams
+//   • angled dark console with a LARGE high-contrast live canvas LCD showing its own
+//     label (1 / 2 / 3) and the real-time total grams
+//   • warm highlight ring (hover / drag target / next-tap flash)
 // ---------------------------------------------------------------------------
-export function buildScale(scene) {
+function roundRectPath(c, x, y, w, h, r) {
+  c.beginPath();
+  c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.quadraticCurveTo(x + w, y, x + w, y + r);
+  c.lineTo(x + w, y + h - r); c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  c.lineTo(x + r, y + h); c.quadraticCurveTo(x, y + h, x, y + h - r);
+  c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y); c.closePath();
+}
+
+export function buildScaleUnit(scene, pan) {
   const group = new THREE.Group();
-  group.name = 'digital-scale';
-  const bodyH = BOWL.bodyH, bodyHW = BOWL.bodyHW, bodyHD = BOWL.bodyHD;
+  group.name = 'digital-scale-' + pan.label;
+  const bodyH = SCALE_BODY.h, bodyHW = SCALE_BODY.hw, bodyHD = SCALE_BODY.hd;
+  const innerR = pan.innerR, outerR = pan.outerR;
+  const panOffsetZ = pan.z - pan.groupZ; // pan sits toward the back of the body
+  const consoleZ = 0.48;                 // LCD console at the front
 
   // ---- matte cream body (rounded slab, sitting on board top)
   const ceramic = makeCeramicTextures();
-  ceramic.map.repeat.set(0.55, 0.55); ceramic.bump.repeat.set(0.55, 0.55);
-  const bodyShape = roundedRectShape(bodyHW * 2, bodyHD * 2, 0.34);
-  const bevel = 0.026;
+  ceramic.map.repeat.set(0.9, 0.9); ceramic.bump.repeat.set(0.9, 0.9);
+  const bodyShape = roundedRectShape(bodyHW * 2, bodyHD * 2, 0.2);
+  const bevel = 0.02;
   const bodyGeo = new THREE.ExtrudeGeometry(bodyShape, {
-    depth: bodyH - bevel * 2, bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 5, curveSegments: 12,
+    depth: bodyH - bevel * 2, bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 4, curveSegments: 10,
   });
   bodyGeo.rotateX(-Math.PI / 2);
   bodyGeo.translate(0, bevel, 0);
@@ -188,16 +217,17 @@ export function buildScale(scene) {
 
   // subtle dark seam ring around the pan foot for depth
   const seam = new THREE.Mesh(
-    new THREE.CylinderGeometry(1.215, 1.235, 0.02, 64),
+    new THREE.CylinderGeometry(outerR + 0.025, outerR + 0.04, 0.016, 64),
     new THREE.MeshStandardMaterial({ color: 0x8b7d6b, roughness: 0.6, metalness: 0.1 })
   );
-  seam.position.y = bodyH + 0.008; seam.castShadow = false; seam.receiveShadow = true;
+  seam.position.set(0, bodyH + 0.005, panOffsetZ); seam.castShadow = false; seam.receiveShadow = true;
   group.add(seam);
 
   // ---- circular brushed stainless weighing platform
+  const lift = SCALE_BODY.panFloorLift - (bodyH - 0.004); // pan lathe top height above pan.position.y
   const panProfile = [
-    [0.0, 0.06], [1.1, 0.06], [1.165, 0.052], [1.195, 0.032], [1.2, 0.008],
-    [1.2, 0.0], [0.0, 0.0],
+    [0.0, lift], [innerR - 0.012, lift], [innerR + 0.022, lift - 0.006], [outerR - 0.004, lift - 0.02], [outerR, lift - 0.04],
+    [outerR, 0.0], [0.0, 0.0],
   ].map(([r, y]) => new THREE.Vector2(r, y));
   const panGeo = new THREE.LatheGeometry(panProfile, 72);
   panGeo.computeVertexNormals();
@@ -207,90 +237,124 @@ export function buildScale(scene) {
     clearcoat: 0.22, clearcoatRoughness: 0.32, envMapIntensity: 1.35,
     side: THREE.DoubleSide,
   });
-  const pan = new THREE.Mesh(panGeo, panMat);
-  pan.position.y = bodyH - 0.004;
-  pan.castShadow = true; pan.receiveShadow = true;
-  group.add(pan);
+  const panMesh = new THREE.Mesh(panGeo, panMat);
+  panMesh.position.set(0, bodyH - 0.004, panOffsetZ);
+  panMesh.castShadow = true; panMesh.receiveShadow = true;
+  group.add(panMesh);
 
-  // ---- angled console + live canvas LCD
+  // ---- angled console + large live canvas LCD
   const lcdCanvas = document.createElement('canvas');
   lcdCanvas.width = 512; lcdCanvas.height = 200;
   const lcdCtx = lcdCanvas.getContext('2d');
   const lcdTexture = new THREE.CanvasTexture(lcdCanvas);
   lcdTexture.colorSpace = THREE.SRGBColorSpace;
   lcdTexture.anisotropy = 8;
-  const tilt = -0.62; // face tilts up toward the viewer (+z), rising above the pan's front rim
-  const housingMat = new THREE.MeshPhysicalMaterial({ color: 0x3a322b, roughness: 0.42, metalness: 0.15, clearcoat: 0.35, clearcoatRoughness: 0.4, envMapIntensity: 0.8 });
-  const housing = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.06, 0.46), housingMat);
-  housing.position.set(0, bodyH + 0.165, 1.09);
+  const tilt = -0.64; // face tilts up toward the viewer (+z), rising above the pan's front rim
+  const housingMat = new THREE.MeshPhysicalMaterial({ color: 0x322b25, roughness: 0.42, metalness: 0.15, clearcoat: 0.35, clearcoatRoughness: 0.4, envMapIntensity: 0.8 });
+  const normal = new THREE.Vector3(0, Math.sin(-tilt), Math.cos(tilt));
+  const lcdCenter = new THREE.Vector3(0, bodyH + 0.165, consoleZ).addScaledVector(normal, 0.126);
+  // dark bezel slab just behind the glass so the LCD reads as a console screen (frame around it)
+  const housing = new THREE.Mesh(new THREE.BoxGeometry(0.99, 0.40, 0.05), housingMat);
+  housing.position.copy(lcdCenter).addScaledVector(normal, -0.028);
   housing.rotation.x = tilt;
   housing.castShadow = true; housing.receiveShadow = true;
   group.add(housing);
-  // sloped wedge console base so the screen reads as part of the moulded body
-  const wedge = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.15, 0.44), bodyMat);
-  wedge.position.set(0, bodyH + 0.05, 1.09); wedge.rotation.x = tilt * 0.45;
-  wedge.castShadow = true; wedge.receiveShadow = true;
-  group.add(wedge);
+  // small moulded pedestal under the screen so it stands on the deck
+  const pedestal = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.13, 0.14), bodyMat);
+  pedestal.position.set(0, bodyH + 0.03, consoleZ - 0.08);
+  pedestal.rotation.x = tilt * 0.35;
+  pedestal.castShadow = true; pedestal.receiveShadow = true;
+  group.add(pedestal);
   const lcdMat = new THREE.MeshBasicMaterial({ map: lcdTexture, toneMapped: false });
-  const lcd = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 0.383), lcdMat);
+  const lcd = new THREE.Mesh(new THREE.PlaneGeometry(0.94, 0.367), lcdMat);
   lcd.rotation.x = tilt;
-  const normal = new THREE.Vector3(0, Math.sin(-tilt), Math.cos(tilt));
-  lcd.position.copy(housing.position).addScaledVector(normal, 0.0335);
+  lcd.position.copy(lcdCenter);
   lcd.renderOrder = 2;
   group.add(lcd);
 
   // two small matte buttons on the deck beside the console
   const btnMat = new THREE.MeshStandardMaterial({ color: 0xbfb19d, roughness: 0.55, metalness: 0.05 });
-  for (const bx of [-0.74, 0.74]) {
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.022, 20), btnMat);
-    b.position.set(bx, bodyH + 0.011, 0.9); b.castShadow = true; b.receiveShadow = true;
+  for (const bx of [-0.52, 0.52]) {
+    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.04, 0.016, 20), btnMat);
+    b.position.set(bx, bodyH + 0.008, 0.4); b.castShadow = true; b.receiveShadow = true;
     group.add(b);
   }
 
-  group.position.set(BOWL.x, BOWL.baseY, BOWL.z);
+  // ---- highlight ring around the pan (hover / next-tap flash)
+  const hlMatRing = new THREE.MeshBasicMaterial({ color: 0xffb24a, transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
+  const hlMatGlow = new THREE.MeshBasicMaterial({ color: 0xffd08a, transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
+  const ringGeo = new THREE.RingGeometry(outerR + 0.035, outerR + 0.105, 64); ringGeo.rotateX(-Math.PI / 2);
+  const hlRing = new THREE.Mesh(ringGeo, hlMatRing); hlRing.position.set(0, bodyH + 0.014, panOffsetZ); hlRing.renderOrder = 4;
+  const glowGeo = new THREE.CircleGeometry(innerR, 48); glowGeo.rotateX(-Math.PI / 2);
+  const hlGlow = new THREE.Mesh(glowGeo, hlMatGlow); hlGlow.position.set(0, lift + bodyH - 0.004 + 0.006, panOffsetZ); hlGlow.renderOrder = 1.5;
+  group.add(hlRing, hlGlow);
+  function setHighlight(a) {
+    const v = Math.max(0, Math.min(1, Number(a) || 0));
+    hlRing.material.opacity = v * 0.95; hlGlow.material.opacity = v * 0.26;
+    hlRing.visible = v > 0.01; hlGlow.visible = v > 0.01;
+  }
+  setHighlight(0);
+
+  group.position.set(pan.x, pan.baseY, pan.groupZ);
   group.visible = false;
   scene.add(group);
   // shadow blob under the scale
-  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(3.7, 3.7), new THREE.MeshBasicMaterial({ map: makeContactShadowTexture(), transparent: true, depthWrite: false, opacity: 0.55, color: 0x1a0e06 }));
-  shadow.rotation.x = -Math.PI / 2; shadow.position.set(BOWL.x + 0.05, BOARD_TOP + 0.006, BOWL.z + 0.08); shadow.visible = false;
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.95, 1.95), new THREE.MeshBasicMaterial({ map: makeContactShadowTexture(), transparent: true, depthWrite: false, opacity: 0.5, color: 0x1a0e06 }));
+  shadow.rotation.x = -Math.PI / 2; shadow.position.set(pan.x + 0.02, BOARD_TOP + 0.005, pan.groupZ + 0.04); shadow.visible = false;
   scene.add(shadow);
 
-  function drawLcd(totalG, subText = '') {
+  function drawLcd(totalG) {
     const c = lcdCtx, W = 512, H = 200;
-    // backlit LCD greenish-grey panel
+    // backlit warm-cream LCD panel
     const bg = c.createLinearGradient(0, 0, 0, H);
-    bg.addColorStop(0, '#d3dcc9'); bg.addColorStop(0.5, '#c8d2bd'); bg.addColorStop(1, '#b6c2ab');
+    bg.addColorStop(0, '#eef1dd'); bg.addColorStop(0.55, '#dfe6cc'); bg.addColorStop(1, '#c8d2b4');
     c.fillStyle = bg; c.fillRect(0, 0, W, H);
-    // inner shadow bezel
-    c.strokeStyle = 'rgba(40,52,38,0.55)'; c.lineWidth = 9; c.strokeRect(4, 4, W - 8, H - 8);
-    c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 3; c.strokeRect(12, 12, W - 24, H - 24);
-    // small caption row
-    c.fillStyle = 'rgba(30,42,28,0.72)';
-    c.font = '600 22px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
+    // bezel
+    c.strokeStyle = 'rgba(26,38,24,0.72)'; c.lineWidth = 12; c.strokeRect(6, 6, W - 12, H - 12);
+    c.strokeStyle = 'rgba(255,255,255,0.42)'; c.lineWidth = 3; c.strokeRect(17, 17, W - 34, H - 34);
+    // scale-number badge (left) — solid dark tile with a big cream numeral
+    const bx = 26, by = 30, bw = 104, bh = 140;
+    c.fillStyle = '#1f2a1c';
+    roundRectPath(c, bx, by, bw, bh, 18); c.fill();
+    c.fillStyle = '#f3efd8';
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.font = '800 120px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
+    c.fillText(String(pan.label), bx + bw / 2, by + bh / 2 + 6);
+    // tiny caption
+    c.fillStyle = 'rgba(24,36,22,0.78)';
+    c.font = '700 24px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
     c.textAlign = 'left'; c.textBaseline = 'alphabetic';
-    c.fillText('DIGITAL SCALE', 26, 40);
-    c.textAlign = 'right';
-    c.fillText(subText || 'NET g', W - 26, 40);
+    c.fillText('SCALE ' + pan.label, bx + bw + 18, 46);
     // ghost 8s (unlit segments feel)
     const val = Math.max(0, Math.round(Number(totalG) || 0));
     const str = String(Math.min(9999, val));
+    const dy = 126;
     c.textAlign = 'right'; c.textBaseline = 'middle';
-    c.font = '700 136px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
-    c.fillStyle = 'rgba(40,56,38,0.10)';
-    c.fillText('8888', W - 96, H * 0.62);
-    // live digits
-    c.fillStyle = '#1b2619';
-    c.fillText(str, W - 96, H * 0.62);
+    c.font = '800 152px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
+    c.fillStyle = 'rgba(24,38,22,0.10)';
+    c.fillText('8888', W - 78, dy);
+    // live digits — near-black on the light panel for maximum contrast
+    c.fillStyle = '#0d160c';
+    c.fillText(str, W - 78, dy);
     // unit
-    c.textAlign = 'left'; c.font = '700 60px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
-    c.fillText('g', W - 84, H * 0.70);
+    c.textAlign = 'left'; c.font = '800 62px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
+    c.fillStyle = '#12200f';
+    c.fillText('g', W - 72, dy + 26);
     // tiny indicator dot when non-zero
-    if (val > 0) { c.fillStyle = '#2f6a3a'; c.beginPath(); c.arc(40, H - 30, 8, 0, Math.PI * 2); c.fill(); }
+    if (val > 0) { c.fillStyle = '#2f6a3a'; c.beginPath(); c.arc(W - 34, 44, 9, 0, Math.PI * 2); c.fill(); }
     lcdTexture.needsUpdate = true;
   }
   drawLcd(0);
 
-  return { group, body, pan, lcd, lcdCanvas, lcdTexture, shadow, drawLcd, tex: [ceramic.map, ceramic.bump, brushed] };
+  return {
+    pan, group, body, panMesh: panMesh, lcd, lcdCanvas, lcdTexture, shadow, drawLcd, setHighlight,
+    hlRing, hlGlow, hl: 0, tex: [ceramic.map, ceramic.bump, brushed],
+  };
+}
+
+// Builds all three side-by-side scales and returns their units (index 0..2 = 저울 1..3).
+export function buildScales(scene) {
+  return PANS.map((pan) => buildScaleUnit(scene, pan));
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +472,6 @@ export class CrumbField {
 
   update(dt) {
     const items = this.items;
-    const { x: bx, z: bz, innerR, outerR, rimTop, floorY } = BOWL;
     for (let i = 0; i < items.length; i++) {
       const c = items[i];
       if (c.settled) continue;
@@ -416,12 +479,15 @@ export class CrumbField {
       c.vy -= 13 * dt;
       c.x += c.vx * dt; c.y += c.vy * dt; c.z += c.vz * dt;
       c.rx += c.wx * dt; c.ry += c.wy * dt; c.rz += c.wz * dt;
-      const d = Math.hypot(c.x - bx, c.z - bz);
       let ground = 0, onBoard = Math.abs(c.x) < BOARD.w / 2 && Math.abs(c.z) < BOARD.d / 2;
       if (onBoard) ground = BOARD_TOP;
-      // crumbs that land on the scale body rest on its deck
-      if (Math.abs(c.x - bx) < BOWL.bodyHW && Math.abs(c.z - bz) < BOWL.bodyHD) ground = BOARD_TOP + BOWL.bodyH;
-      if (d < innerR) ground = floorY; else if (d < outerR) ground = rimTop;
+      // crumbs that land on one of the three scales rest on its deck / pan
+      for (let k = 0; k < PANS.length; k++) {
+        const p = PANS[k];
+        if (Math.abs(c.x - p.x) < SCALE_BODY.hw && Math.abs(c.z - p.groupZ) < SCALE_BODY.hd) ground = BOARD_TOP + SCALE_BODY.h;
+        const d = Math.hypot(c.x - p.x, c.z - p.z);
+        if (d < p.innerR) ground = p.floorY; else if (d < p.outerR) ground = p.rimTop;
+      }
       if (c.y <= ground + 0.012) {
         c.y = ground + 0.012;
         if (c.vy < -1.1) { c.vy = -c.vy * 0.28; c.vx *= 0.55; c.vz *= 0.55; }

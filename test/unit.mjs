@@ -16,6 +16,7 @@ import { StageRegistry } from '../public/js/stage.js';
 import {
   TARGET_CHOICES, randomTargetN, isValidTarget, estimateCakeWeight, computePieceWeights,
   computeAccuracy, sumWeights, formatGrams, formatPct,
+  computeThreeScaleResult, THREE_SCALE_COUNT, THREE_SCALE_K,
 } from '../public/js/scale.js';
 import { AIM, screenDirToGround, anchoredDir, computeAim, lineChord } from '../public/js/aim.js';
 import { KNOCK, tipThreshold, knockOutcome, bladeTouches, applyKnock, stepKnock, neighborPush } from '../public/js/knock.js';
@@ -543,13 +544,39 @@ await test('free aim: the line pivots around the start point on the cake (organi
   assert.ok(Math.abs(a2.yaw - (-Math.PI / 4)) < 1e-9, 'blade yaw follows the 45° cut immediately');
   assert.equal(anchoredDir(0, 0, 0.01, 0, 0.04), null, 'tiny movement gives no direction');
 });
+await test('v1.3.0 free aim: a drag started OUTSIDE the cake cuts strictly along the dragged points — no pull to (0,0)', () => {
+  // start on the board above the cake (off-centre), drag horizontally: the cut is the line z=-0.45
+  const anchor = [0.42, -0.45], end = [1.9, -0.45];
+  const dir = anchoredDir(anchor[0], anchor[1], end[0], end[1]);
+  assert.ok(dir && Math.abs(dir.x - 1) < 1e-9 && Math.abs(dir.z) < 1e-9);
+  const aim = computeAim({ mode: 'free', anchor, dir, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(aim.active && aim.hits);
+  assert.ok(Math.abs(aim.pz + 0.45) < 1e-9, 'the line passes through the start point: pz=' + aim.pz);
+  assert.ok(Math.abs(aim.px - 0.42) < 1e-9, 'anchor x kept');
+  assert.ok(aim.chord.len > 1.6 && aim.chord.len < 1.9, 'off-centre chord ' + aim.chord.len.toFixed(2));
+  assert.ok(Math.abs(aim.entry[1] + 0.45) < 1e-9 && Math.abs(aim.exit[1] + 0.45) < 1e-9, 'chord lies on z=-0.45');
+  // every point of the chord is exactly on the infinite line through anchor with direction dir
+  for (const p of [aim.entry, aim.exit]) {
+    const cross = dir.x * (p[1] - anchor[1]) - dir.z * (p[0] - anchor[0]);
+    assert.ok(Math.abs(cross) < 1e-9, 'entry/exit lie on the dragged line');
+  }
+  // even if a legacy caller passes mode:"diameter", the line never snaps to the centre
+  const legacy = computeAim({ mode: 'diameter', anchor, dir, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(Math.abs(legacy.pz + 0.45) < 1e-9 && Math.abs(legacy.px - 0.42) < 1e-9, 'no automatic centre-passing');
+  // sliding that line further off-centre moves the chord with it (no magnetic pull)
+  const aim2 = computeAim({ mode: 'free', anchor: [0, -0.72], dir: { x: 1, z: 0 }, center: [0, 0], polygons: [roundPoly] });
+  assert.ok(aim2.chord.len > 1.2 && aim2.chord.len < 1.5, 'narrow off-centre chord ' + aim2.chord.len.toFixed(2));
+  // a drag from outside that never crosses the cake yields no chord (no hidden centre cut)
+  const miss = computeAim({ mode: 'free', anchor: [0.3, -1.4], dir: { x: 1, z: 0 }, center: [0, 0], polygons: [roundPoly] });
+  assert.equal(miss.active, true); assert.equal(miss.hits, false); assert.equal(miss.chord, null);
+});
 await test('aim against several cut pieces spans every piece; a line missing the cake has no chord', () => {
   const r = splitPolygonByLine(roundPoly, 0, 0, 1, 0, 0.001);
-  const aim = computeAim({ mode: 'diameter', dir: { x: 1, z: 0.2 }, center: [0, 0], polygons: [r.a, r.b] });
+  const aim = computeAim({ mode: 'free', anchor: [0, 0], dir: { x: 1, z: 0.2 }, center: [0, 0], polygons: [r.a, r.b] });
   assert.ok(aim.hits && aim.chord.len > 1.7, 'spans both halves: ' + aim.chord.len);
   const miss = computeAim({ mode: 'free', anchor: [0, 1.5], dir: { x: 1, z: 0 }, center: [0, 0], polygons: [roundPoly] });
   assert.equal(miss.active, true); assert.equal(miss.hits, false); assert.equal(miss.chord, null);
-  const bad = computeAim({ mode: 'diameter', dir: null, center: [0, 0], polygons: [roundPoly] });
+  const bad = computeAim({ mode: 'free', anchor: [0, 0], dir: null, center: [0, 0], polygons: [roundPoly] });
   assert.equal(bad.active, false);
   assert.equal(lineChord([], 0, 0, 1, 0), null);
   assert.ok(AIM.deadZonePx <= 10);
@@ -608,6 +635,128 @@ await test('v1.2.1: app.js slicing stage applies no knock impulse (no applyKnock
   assert.ok(appSrc.includes("knockAt: () => 'none'"), 'test helper knockAt is a no-op');
 });
 
+console.log('\n[11] Three-scale weight comparison math (v1.3.0)');
+await test('equal three scales → exactly 100.0% (ideal = total / 3)', () => {
+  const r = computeThreeScaleResult([280, 280, 280], 840);
+  assert.equal(r.accuracyPct, 100);
+  assert.equal(r.idealWeight, 280);
+  assert.equal(r.totalWeight, 840);
+  assert.equal(r.maxDiff, 0);
+  assert.equal(r.emptyScales, 0);
+  assert.equal(r.targetN, 3);
+  assert.equal(THREE_SCALE_COUNT, 3);
+  assert.ok(THREE_SCALE_K > 0.5 && THREE_SCALE_K < 3);
+  const r2 = computeThreeScaleResult([847 / 3, 847 / 3, 847 / 3], 847);
+  assert.equal(r2.accuracyPct, 100);
+});
+await test('slightly uneven three scales → high 90s, closer scores higher', () => {
+  const a = computeThreeScaleResult([270, 282, 288], 840);
+  assert.ok(a.accuracyPct >= 94 && a.accuracyPct <= 98.5, 'pct=' + a.accuracyPct);
+  assert.equal(a.maxDiff, 18);
+  const b = computeThreeScaleResult([278, 284, 280], 842);
+  assert.ok(b.accuracyPct > a.accuracyPct && b.accuracyPct >= 98, 'closer split scores higher: ' + b.accuracyPct);
+  assert.ok(b.maxDiff === 6);
+  const c = computeThreeScaleResult([230, 300, 310], 840);
+  assert.ok(c.accuracyPct >= 80 && c.accuracyPct < a.accuracyPct, 'looser split ' + c.accuracyPct);
+});
+await test('unbalanced / empty scales are clearly penalised (all on one scale → low %)', () => {
+  const one = computeThreeScaleResult([840, 0, 0], 840);
+  assert.ok(one.accuracyPct < 25, 'all on one scale pct=' + one.accuracyPct);
+  assert.equal(one.emptyScales, 2);
+  assert.equal(one.maxDiff, 840);
+  const two = computeThreeScaleResult([420, 420, 0], 840);
+  assert.ok(two.accuracyPct > one.accuracyPct && two.accuracyPct < 60, 'two scales only pct=' + two.accuracyPct);
+  assert.equal(two.emptyScales, 1);
+  const nothing = computeThreeScaleResult([0, 0, 0], 840);
+  assert.ok(nothing.accuracyPct < 5 && nothing.emptyScales === 3, 'empty pct=' + nothing.accuracyPct);
+  // leaving pieces un-placed lowers the score too (sum placed < total → all scales under ideal)
+  const partial = computeThreeScaleResult([280, 280, 0], 840);
+  assert.ok(partial.accuracyPct < 60 && partial.unplacedWeight > 0, 'partial pct=' + partial.accuracyPct);
+});
+await test('three-scale result: NaN / negative / missing input is guarded, always finite 0..100', () => {
+  for (const [ws, tot] of [[null, 840], [undefined, undefined], [[NaN, 100, 100], 840], [[Infinity, -50, 300], 840], [[100, 100], 840], [[100, 'x', 100], 'oops'], [[], 0], [[0, 0, 0], NaN], [[300, 300, 300], -5]]) {
+    const r = computeThreeScaleResult(ws, tot);
+    assert.ok(Number.isFinite(r.accuracyPct) && r.accuracyPct >= 0 && r.accuracyPct <= 100, JSON.stringify([ws, tot, r]));
+    assert.ok(Number.isFinite(r.idealWeight) && Number.isFinite(r.totalWeight) && Number.isFinite(r.maxDiff));
+    assert.equal(r.scaleWeights.length, 3);
+    assert.ok(r.scaleWeights.every((v) => Number.isFinite(v) && v >= 0));
+    assert.ok(r.emptyScales >= 0 && r.emptyScales <= 3);
+  }
+  // missing total falls back to the sum of the placed weights
+  const fb = computeThreeScaleResult([200, 100, 100], NaN);
+  assert.equal(fb.totalWeight, 400);
+  assert.ok(fb.accuracyPct < 80 && fb.accuracyPct > 0);
+});
+await test('weight conservation: piece weights sum to the cake total and distribute across 3 scales', () => {
+  const recipe = CAKES[7];
+  const pieces = [{ area: 0.7, decor: 2 }, { area: 0.45, decor: 1 }, { area: 0.5, decor: 0 }, { area: 0.32, decor: 3 }, { area: 0.4, decor: 1 }, { area: 0.28, decor: 0 }];
+  const info = computePieceWeights(pieces, recipe);
+  const ws = info.pieceWeights;
+  assert.ok(Math.abs(ws.reduce((s, v) => s + v, 0) - info.totalWeight) < 1e-6, 'piece weights conserve the cake');
+  // hand-distribute the 6 pieces: 2 onto each scale
+  const pans = [ws[0] + ws[5], ws[1] + ws[4], ws[2] + ws[3]];
+  const r = computeThreeScaleResult(pans, info.totalWeight);
+  assert.ok(Math.abs(r.scaleWeights.reduce((s, v) => s + v, 0) - info.totalWeight) < 1e-6, 'scale totals conserve the cake');
+  assert.ok(Math.abs(r.idealWeight - info.totalWeight / 3) < 1e-9);
+  assert.equal(r.maxDiff, Math.max(...pans) - Math.min(...pans));
+  assert.ok(r.accuracyPct > 80 && r.accuracyPct <= 100, 'area-proportional distribution scores ' + r.accuracyPct);
+});
+
+console.log('\n[12] PlatingSim on three side-by-side pans (v1.3.0)');
+const PANS3 = [
+  { x: -1.52, z: 0.06, innerR: 0.52, outerR: 0.59, rimTop: 0.392, floorY: 0.392 },
+  { x: 0, z: 0.06, innerR: 0.52, outerR: 0.59, rimTop: 0.392, floorY: 0.392 },
+  { x: 1.52, z: 0.06, innerR: 0.52, outerR: 0.59, rimTop: 0.392, floorY: 0.392 },
+];
+function makeThreeSim(seed = 1) { return new PlatingSim({ pans: PANS3, board: { hw: 2.6, hd: 2.0 }, tableY: 0.2, marbleY: 0.0, gravity: 15, breakSpeed: 10.5, rimBreakFactor: 0.9, seed }); }
+await test('a piece dropped over each of the 3 pans rests on its own pan floor and weighs on that pan only', () => {
+  const sim = makeThreeSim(31);
+  const bs = PANS3.map((p, i) => { const b = sim.addBody({ poly: circle(0.3), h: 1, x: p.x, y: p.floorY + 0.4, z: p.z, tag: 't' + i }); b.weightG = 100 * (i + 1); return b; });
+  run(sim, 2.5);
+  bs.forEach((b, i) => {
+    assert.ok(b.resting, 'resting ' + i);
+    assert.ok(Math.abs(b.y - PANS3[i].floorY) < 0.03, 'on pan floor ' + i + ' y=' + b.y.toFixed(3));
+    assert.equal(sim.panIndexOf(b.x, b.z), i, 'panIndexOf → ' + i);
+  });
+  const sum = sim.summary();
+  assert.equal(sum.spilled, 0);
+  assert.equal(sum.inBowl, 3);
+  assert.deepEqual(sum.perPan.map((p) => p.count), [1, 1, 1]);
+  assert.deepEqual(sum.perPan.map((p) => p.weight), [100, 200, 300]);
+  assert.equal(sim.stats.broken, 0, 'ordinary drops onto the compact pans do not fracture');
+});
+await test('pieces on different pans never stack on / support each other (they stay on their own pan)', () => {
+  const sim = makeThreeSim(32);
+  const big = circle(0.85); // overhangs a compact pan toward its neighbour
+  const a = sim.addBody({ poly: big, h: 1, x: PANS3[0].x + 0.3, y: PANS3[0].floorY + 0.3, z: PANS3[0].z, tag: 'a' });
+  const b = sim.addBody({ poly: big, h: 1, x: PANS3[1].x - 0.3, y: PANS3[1].floorY + 0.3, z: PANS3[1].z, tag: 'b' });
+  run(sim, 2.5);
+  assert.ok(a.resting && b.resting);
+  assert.ok(Math.abs(a.y - PANS3[0].floorY) < 0.05, 'a on its pan floor y=' + a.y.toFixed(3));
+  assert.ok(Math.abs(b.y - PANS3[1].floorY) < 0.05, 'b on its pan floor y=' + b.y.toFixed(3));
+  assert.ok(!b.noPileSupport || b.y < PANS3[1].floorY + 0.05, 'no pile-overflow creep from the neighbour');
+});
+await test('a piece dropped between the scales or in front lands on the board / marble and counts as spilled', () => {
+  const sim = makeThreeSim(33);
+  const mid = sim.addBody({ poly: circle(0.25), h: 1, x: 0.76, y: 1.2, z: 0.06 }); // gap between pan 1 & 2
+  const front = sim.addBody({ poly: circle(0.3), h: 1, x: 0.4, y: 1.2, z: 2.6 }); // marble in front of board
+  run(sim, 2.5);
+  assert.ok(mid.resting && Math.abs(mid.y - 0.2) < 0.03, 'gap piece on board top y=' + mid.y.toFixed(3));
+  assert.ok(front.resting && Math.abs(front.y - 0.0) < 0.03, 'front piece on marble y=' + front.y.toFixed(3));
+  const sum = sim.summary();
+  assert.equal(sum.spilled, 2);
+  assert.deepEqual(sum.perPan.map((p) => p.count), [0, 0, 0]);
+});
+await test('legacy single-bowl PlatingSim API is unchanged (bowl only → 1 pan)', () => {
+  const sim = new PlatingSim({ bowl: BOWL, tableY: 0.2, gravity: 12, breakSpeed: 6.2, seed: 2 });
+  assert.equal(sim.pans.length, 1);
+  assert.equal(sim.pans[0].innerR, BOWL.innerR);
+  const b = sim.addBody({ poly: circle(0.3), h: 1, x: 0, y: BOWL.rimTop + 0.4, z: 0 });
+  run(sim, 2.0);
+  assert.ok(b.resting && Math.abs(b.y - BOWL.floorY) < 0.03);
+  assert.equal(sim.summary().spilled, 0);
+});
+
 console.log('\n[4] Server API (memory fallback + no-cache headers)');
 const PORT = 4100 + Math.floor(Math.random() * 400);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -615,9 +764,9 @@ const srv = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...proces
 srv.stdout.on('data', () => {}); srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
 for (let i = 0; i < 60; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch (_) {} await new Promise((r) => setTimeout(r, 150)); }
 
-await test('GET /api/health returns ok, version 1.2.1', async () => {
+await test('GET /api/health returns ok, version 1.3.0', async () => {
   const r = await fetch(BASE + '/api/health'); const j = await r.json();
-  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.2.1');
+  assert.equal(j.ok, true); assert.equal(j.name, 'cake-slice-3d'); assert.equal(j.version, '1.3.0');
   assert.ok('connected' in j.db);
 });
 await test('POST /api/finish records session + gallery (old payload still works), GET /api/stats aggregates', async () => {
@@ -650,7 +799,7 @@ await test('static assets served with Cache-Control: no-cache and ?v= query in i
     assert.equal(r.status, 200, p);
     const cc = r.headers.get('cache-control') || '';
     assert.ok(cc.includes('no-cache'), p + ' cache-control=' + cc);
-    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.2.1')); assert.ok(html.includes('/js/app.js?v=1.2.1')); }
+    if (p === '/') { const html = await r.text(); assert.ok(html.includes('/css/style.css?v=1.3.0')); assert.ok(html.includes('/js/app.js?v=1.3.0')); }
   }
 });
 await test('index.html has the dedicated 「다 올렸어요」 button (hidden until weighing) and no auto-popup trigger', async () => {
@@ -670,9 +819,28 @@ await test('index.html has the mission bar, viewpoint bar (비스듬히/위에�
   // no manual n picker (random mission target)
   assert.ok(!/id="targetPicker"/.test(html));
 });
-await test('package.json version bumped to 1.2.1', async () => {
+await test('package.json version bumped to 1.3.0', async () => {
   const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.2.1');
+  assert.equal(pkg.version, '1.3.0');
+});
+await test('v1.3.0 UI: three-scale mission, next-scale chip, serif three-scale result sheet (세 저울 일치율 / 최대 차이)', async () => {
+  const html = await (await fetch(BASE + '/')).text();
+  for (const id of ['nextScaleChip', 'nextScaleNo', 'nextScaleDots', 'resultMaxDiff']) assert.ok(html.includes(`id="${id}"`), 'missing #' + id);
+  for (const label of ['목표 3개 저울 균형', '다음: 저울', '세 저울 비교', '세 저울 일치율', '이상적 무게']) assert.ok(html.includes(label), 'missing label ' + label);
+  assert.ok(!html.includes('목표 4등분'), 'old n-equal mission label removed');
+  const css = await (await fetch(BASE + '/css/style.css')).text();
+  assert.ok(/serif/.test(css.split('.sheet-pct')[1].split('}')[0]), 'result % uses a serif face');
+  assert.ok(css.includes('.next-chip') && css.includes('.sheet-maxdiff') && css.includes('.wt-tag'));
+});
+await test('v1.3.0 app.js: 3 pans wired, no centre-diameter snapping, keeps v1.2.1 protections', async () => {
+  const appSrc = await (await import('node:fs/promises')).readFile(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(appSrc.includes('buildScales(scene)'), 'three scales built');
+  assert.ok(appSrc.includes('computeThreeScaleResult(state.scaleTotals'), 'three-scale result used');
+  assert.ok(appSrc.includes('pans: PANS.map'), 'sim runs on the three pans');
+  assert.ok(appSrc.includes("drag.mode = 'free'"), 'every drag is a free cut');
+  assert.ok(!appSrc.includes("mode: drag.mode === 'diameter'"), 'no diameter centre snapping');
+  assert.ok(appSrc.includes('breakSpeed: 10.5'), 'v1.2.1 fracture threshold preserved');
+  assert.ok(appSrc.includes('다 올렸어요') || appSrc.includes('finishPlating'), 'explicit finish kept');
 });
 await test('index.html contains no unicode emoji in buttons (inline SVG only)', async () => {
   const html = await (await fetch(BASE + '/')).text();

@@ -61,13 +61,40 @@ const DEFAULTS = {
 
 export class PlatingSim {
   constructor(opts = {}) {
-    this.opt = { ...DEFAULTS, ...opts, bowl: { ...DEFAULTS.bowl, ...(opts.bowl || {}) } };
+    // v1.3.0: `pans` is an array of weighing discs (three side-by-side scales).
+    // The legacy single `bowl` option still works and becomes the only pan.
+    const pansIn = Array.isArray(opts.pans) && opts.pans.length ? opts.pans : [opts.bowl || {}];
+    this.pans = pansIn.map((p) => ({ ...DEFAULTS.bowl, ...p }));
+    this.opt = {
+      ...DEFAULTS, ...opts,
+      bowl: this.pans[0],
+      pans: this.pans,
+      marbleY: Number.isFinite(opts.marbleY) ? opts.marbleY : 0,
+    };
     this.rng = mulberry32(this.opt.seed);
     this.bodies = [];
     this.nextId = 1;
     this.events = [];
     this.stats = { broken: 0, spills: 0 };
     this.time = 0;
+  }
+
+  // Index of the pan whose footprint contains (x, z), or -1 (board / marble).
+  panIndexOf(x, z) {
+    for (let i = 0; i < this.pans.length; i++) {
+      const p = this.pans[i];
+      if (Math.hypot(x - p.x, z - p.z) < p.outerR) return i;
+    }
+    return -1;
+  }
+
+  // Support group: pieces only stack with pieces on the SAME pan (or both off-pan).
+  _groupOf(x, z) {
+    for (let i = 0; i < this.pans.length; i++) {
+      const p = this.pans[i];
+      if (Math.hypot(x - p.x, z - p.z) < p.outerR + 0.12) return i;
+    }
+    return -1;
   }
 
   addBody(init) {
@@ -199,14 +226,19 @@ export class PlatingSim {
     const rimBreakFactor = Number.isFinite(this.opt.rimBreakFactor) ? this.opt.rimBreakFactor : 0.9;
     const ev = [];
 
+    const boardOpt = this.opt.board || { hw: 2.6, hd: 2.0 };
+    const marbleY = Number.isFinite(this.opt.marbleY) ? this.opt.marbleY : tableY;
     for (const b of this.bodies) {
       if (b.removed || b.held) continue;
+      // a body still gliding to its staging slot (app-driven tween) is frozen for the sim
+      if (b.staging) continue;
 
       // NaN / crash guard: a body that somehow blew up is laid back down calmly instead of
       // poisoning the whole pile or the renderer.
       if (!Number.isFinite(b.x + b.y + b.z + b.vx + b.vy + b.vz + b.squash) ||
           !b.q.every(Number.isFinite)) {
-        b.x = bowl.x; b.z = bowl.z; b.y = bowl.floorY;
+        const p0 = this.pans[0];
+        b.x = p0.x; b.z = p0.z; b.y = p0.floorY;
         b.vx = 0; b.vy = 0; b.vz = 0; b.w = [0, 0, 0];
         b.q = qYaw(0); b.squash = Number.isFinite(b.squashRest) ? b.squashRest : 1; b.squashVel = 0;
         b.resting = true; b.held = false; b.noPileSupport = true;
@@ -240,13 +272,19 @@ export class PlatingSim {
         if (Math.abs(b.squash - target) < 0.0005 && Math.abs(b.squashVel) < 0.005) { b.squash = target; b.squashVel = 0; }
       }
 
-      // container / world support at the body center
+      // container / world support at the body center — nearest of the pans (v1.3.0: three)
+      let bowl = this.pans[0], db = Infinity;
+      for (let pi = 0; pi < this.pans.length; pi++) {
+        const p = this.pans[pi];
+        const dp = Math.hypot(b.x - p.x, b.z - p.z);
+        if (dp < db) { db = dp; bowl = p; }
+      }
       const dxb = b.x - bowl.x, dzb = b.z - bowl.z;
-      const db = Math.hypot(dxb, dzb);
-      const onBoard = Math.abs(b.x - bowl.x) <= (this.opt.board ? this.opt.board.hw : 2.6) && Math.abs(b.z - bowl.z) <= (this.opt.board ? this.opt.board.hd : 2.0);
-      let ground = onBoard ? tableY : this.opt.marbleY, surface = 'table';
+      const onBoard = Math.abs(b.x) <= boardOpt.hw && Math.abs(b.z) <= boardOpt.hd;
+      let ground = onBoard ? tableY : marbleY, surface = 'table';
       if (db < bowl.innerR) { ground = bowl.floorY; surface = 'bowl'; }
       else if (db < bowl.outerR) { ground = bowl.rimTop; surface = 'rim'; }
+      const gB = db < bowl.outerR + 0.12 ? this.pans.indexOf(bowl) : -1;
 
       // bowl wall containment while the piece is below the rim
       if (b.y < bowl.rimTop - 0.015 && db > 0.0001 && db < bowl.innerR) {
@@ -264,10 +302,11 @@ export class PlatingSim {
         }
       }
 
-      // support from other bodies below
+      // support from other bodies below (only pieces on the same pan / both off-pan stack)
       let support = ground, supportBody = null, partial = 0;
       if (!b.noPileSupport) for (const o of this.bodies) {
         if (o === b || o.removed || o.held) continue;
+        if (this._groupOf(o.x, o.z) !== gB) continue;
         if (o.y + o.h * o.squash > b.y + 0.03) continue; // must be below
         if (Math.abs(o.x - b.x) > 2.2 || Math.abs(o.z - b.z) > 2.2) continue;
         const ov = this.overlapRatio(b, o);
@@ -409,18 +448,26 @@ export class PlatingSim {
     return outEv;
   }
 
-  // final tallies
+  // final tallies (per pan for the three-scale comparison)
   summary() {
-    let spilled = 0, inBowl = 0, broken = 0;
-    const { bowl } = this.opt;
+    let spilled = 0, inBowl = 0;
+    const perPan = this.pans.map((p) => ({ weight: 0, count: 0, top: p.floorY }));
     for (const b of this.bodies) {
-      const d = Math.hypot(b.x - bowl.x, b.z - bowl.z);
-      const outside = d > bowl.innerR - 0.02 || b.y < bowl.floorY - 0.02 && d > bowl.innerR - 0.02;
-      if (outside) spilled++;
-      else inBowl++;
+      let onPan = false;
+      for (let i = 0; i < this.pans.length; i++) {
+        const p = this.pans[i];
+        const d = Math.hypot(b.x - p.x, b.z - p.z);
+        if (d <= p.innerR + 0.02 && b.y >= p.floorY - 0.04 && b.y <= p.floorY + 0.9) {
+          onPan = true;
+          perPan[i].count++;
+          perPan[i].weight += Number.isFinite(b.weightG) ? b.weightG : 0;
+          perPan[i].top = Math.max(perPan[i].top, b.y + b.h * b.squash);
+          break;
+        }
+      }
+      if (onPan) inBowl++; else spilled++;
     }
-    broken = this.stats.broken;
-    return { spilled, inBowl, broken, bodies: this.bodies.length };
+    return { spilled, inBowl, broken: this.stats.broken, bodies: this.bodies.length, perPan };
   }
 }
 

@@ -1,14 +1,14 @@
 // 3D Cake Slicing — main app: scene wiring, tactile knife input & free-angle aiming,
-// irregular slicing, N-equal-share mission, 3D digital scale weighing, viewpoint switcher,
-// catalog drawer, accuracy result sheet & lightweight stats recording.
+// irregular slicing, three-scale weight-comparison mission, viewpoint switcher,
+// catalog drawer, three-scale result sheet & lightweight stats recording.
 import * as THREE from './vendor/three.module.min.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { CAKES, CAKE_COUNT } from './cakes50.js';
 import { createCake } from './cakemodel.js';
 import { createKnife } from './knife.js';
 import {
-  buildEnvironment, buildStudioEnvironment, buildTable, buildBoard, buildScale, buildAimGuide, buildContactShadow, buildDoily, CrumbField,
-  BOARD_TOP, BOARD, BOWL,
+  buildEnvironment, buildStudioEnvironment, buildTable, buildBoard, buildScales, buildAimGuide, buildContactShadow, buildDoily, CrumbField,
+  BOARD_TOP, BOARD, PANS, PAN_COUNT,
 } from './scene.js';
 import { CakeAudio } from './audio.js';
 import { PlatingSim, qYaw, qMul, qNorm, qSlerp, qFromAxisAngle } from './physics-core.js';
@@ -16,7 +16,7 @@ import { centroid, mulberry32, pointInPoly } from './geom2d.js';
 import { createCut, stepCut, cutPose, cutPart, CUT_TIMING } from './slicing.js';
 import { StageRegistry } from './stage.js';
 import {
-  randomTargetN, isValidTarget, computePieceWeights, computeAccuracy, formatGrams, formatPct,
+  isValidTarget, computePieceWeights, computeThreeScaleResult, computeAccuracy, formatGrams, formatPct,
 } from './scale.js';
 import { AIM, screenDirToGround, anchoredDir, computeAim } from './aim.js';
 
@@ -29,9 +29,10 @@ const els = {
   drawer: $('catalogDrawer'), scrim: $('drawerScrim'), grid: $('catalogGrid'), btnCloseCatalog: $('btnCloseCatalog'),
   sheet: $('summarySheet'), btnNext: $('btnNext'), btnRetry: $('btnRetry'), loading: $('loading'),
   missionTarget: $('missionTarget'), missionCount: $('missionCount'), landChip: $('landChip'),
+  nextChip: $('nextScaleChip'), nextNo: $('nextScaleNo'), nextDots: $('nextScaleDots'),
   viewTilt: $('viewTilt'), viewTop: $('viewTop'), viewSide: $('viewSide'), viewFree: $('viewFree'),
   resultLabel: $('resultLabel'), resultPct: $('resultPct'), resultMismatch: $('resultMismatch'),
-  idealLabel: $('idealLabel'), resultBars: $('resultBars'), resultFoot: $('resultFoot'),
+  idealLabel: $('idealLabel'), resultBars: $('resultBars'), resultMaxDiff: $('resultMaxDiff'), resultFoot: $('resultFoot'),
 };
 
 // ------------------------------------------------------------------ renderer & scene
@@ -46,18 +47,32 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); state.contextLost++; console.warn('[gl] context lost'); });
 canvas.addEventListener('webglcontextrestored', () => {
-  // three re-uploads its own textures/geometries; the PMREM studio environment must be rebuilt
+  // three re-creates its GL bindings; the PMREM studio environment must be rebuilt and every
+  // canvas/procedural texture flagged for re-upload (otherwise the restored frame loses its
+  // marble, walnut, cake and LCD textures and turns dark).
   state.contextRestored++;
   try {
     const old = scene.environment;
     scene.environment = buildStudioEnvironment(renderer);
     scene.environmentIntensity = 0.4;
     if (old && old.dispose) old.dispose();
+    const texKeys = ['map', 'bumpMap', 'roughnessMap', 'metalnessMap', 'alphaMap', 'emissiveMap', 'normalMap', 'clearcoatRoughnessMap', 'aoMap', 'displacementMap'];
+    scene.traverse((o) => {
+      if (!o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m) continue;
+        for (const k of texKeys) { const tex = m[k]; if (tex && tex.isTexture) { try { tex.needsUpdate = true; } catch (_) {} } }
+        try { m.needsUpdate = true; } catch (_) {}
+      }
+    });
+    for (const u of scaleUnits) { try { u.lcdTexture.needsUpdate = true; } catch (_) {} }
   } catch (_) {}
   console.warn('[gl] context restored');
 });
 const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
 const CAM_TARGET = new THREE.Vector3(0, 0.72, 0.18);
+const PLATING_TARGET = new THREE.Vector3(0, 0.36, 0.75); // centres the three scales + staging lanes
 const controls = new OrbitControls(camera, canvas);
 controls.enabled = false;
 controls.enableDamping = true; controls.dampingFactor = 0.08;
@@ -70,7 +85,7 @@ controls.rotateSpeed = 0.62; controls.zoomSpeed = 0.8;
 const env = buildEnvironment(renderer, scene);
 buildTable(scene);
 buildBoard(scene);
-const scaleUnit = buildScale(scene);
+const scaleUnits = buildScales(scene); // three side-by-side 3D digital scales (저울 1 · 2 · 3)
 const aimGuide = buildAimGuide(scene);
 const doily = buildDoily(scene);
 const cakeShadow = buildContactShadow(scene, 3.4, 0.62);
@@ -98,15 +113,21 @@ const state = {
   rotateMode: false,
   view: 'tilt',      // 'tilt' | 'top' | 'side'
   camTween: null,    // eased camera transition between viewpoint presets
-  targetN: 4,        // mission: random 2..8 per fresh cake, fixed on retry
+  targetN: 3,        // v1.3.0: mission is always — balance the 3 digital scales equally
   weightInfo: null,  // { totalWeight, pieceWeights, idealWeight }
-  accuracy: null,    // snapshot computed when plating starts
+  accuracy: null,    // three-scale result snapshot computed when the result sheet opens
   pieceResults: [],  // [{ id, index, weight }]
   pieceIndexById: null,
-  scalePlaced: 0,    // distinct pieces currently on the scale pan
-  onScaleTotal: 0,   // live grams on the pan
-  lcdWeight: -1,     // last value drawn on the scale LCD
-  lcdDrawn: null,
+  scalePlaced: 0,    // distinct pieces currently resting on any of the 3 pans
+  onScaleTotal: 0,   // live grams across all 3 pans
+  scaleTotals: [0, 0, 0],
+  scaleCounts: [0, 0, 0],
+  lcdWeight: [-1, -1, -1],
+  lcdDrawn: [null, null, null],
+  nextScale: 0,      // pan index that receives the next tap-dropped piece
+  hoverPan: -1,      // pan currently highlighted while dragging a piece over it
+  panFlash: [0, 0, 0],
+  nextAfterLand: null, // pan index whose landing should re-pick the lightest next scale
   lastLandChip: '',
   lastResult: null,
   token: null,
@@ -164,6 +185,11 @@ const VIEW_PRESETS = {
   side: { el: 20, distMul: 1.08 },
 };
 const CAM_TWEEN_DUR = 0.35; // seconds
+const PLATING_WANT_W = 4.9; // world width the three scales must fit (mobile portrait)
+
+function stageTarget() {
+  return state.phase === 'plating' ? PLATING_TARGET.clone() : CAM_TARGET.clone();
+}
 
 function computeFraming(view = state.view) {
   const w = window.innerWidth, h = window.innerHeight;
@@ -179,10 +205,24 @@ function computeFraming(view = state.view) {
     dist = Math.max(dist, 8.0);
   }
   dist *= preset.distMul;
-  // slightly wider frame in the weighing stage so every staging slice around the scale stays on screen
-  if (state.phase === 'plating') dist *= 1.45;
+  let target = CAM_TARGET.clone();
+  // weighing stage: centre the three scales and pull back just enough that the whole stage —
+  // the three pans (x ±2.45) plus the front staging lanes (z → 4.15) and back lane (z = -2.5) —
+  // stays inside the usable frame above the bottom bar on portrait AND landscape screens.
+  if (state.phase === 'plating') {
+    target = PLATING_TARGET.clone();
+    const el = preset.el * Math.PI / 180;
+    const s = Math.sin(el), c = Math.cos(el);
+    const t = Math.tan((fov * Math.PI / 180) / 2);
+    const ty = target.y, tz = target.z;
+    const bf = -ty * c - (4.15 - tz) * s, af = ty * s - (4.15 - tz) * c;
+    const dFront = Math.abs(bf) / (0.80 * t) - af;
+    const bb = (1.3 - ty) * c - (-2.5 - tz) * s, ab = -(1.3 - ty) * s - (-2.5 - tz) * c;
+    const dBack = bb / (0.74 * t) - ab;
+    const dWidth = 2.45 / (t * aspect);
+    dist = Math.max(dist, dWidth, dFront, dBack, 5.2);
+  }
   const el = preset.el * Math.PI / 180;
-  const target = CAM_TARGET.clone();
   const dir = new THREE.Vector3(0, Math.sin(el), Math.cos(el));
   return { fov, pos: target.clone().addScaledVector(dir, dist), target };
 }
@@ -216,7 +256,8 @@ function updateViewBar() {
 function setView(view, { animate = true } = {}) {
   if (!VIEW_PRESETS[view]) return;
   state.view = view;
-  if (state.rotateMode) { state.rotateMode = false; controls.enabled = false; controls.target.copy(CAM_TARGET); }
+  const tgt = stageTarget(view);
+  if (state.rotateMode) { state.rotateMode = false; controls.enabled = false; controls.target.copy(tgt); }
   const f = computeFraming(view);
   camera.fov = f.fov;
   camera.updateProjectionMatrix();
@@ -248,14 +289,14 @@ function setRotateMode(on) {
   controls.enabled = state.rotateMode;
   if (state.rotateMode) {
     state.camTween = null;
-    controls.target.copy(CAM_TARGET);
+    controls.target.copy(stageTarget());
     controls.update();
     if (drag.active) cancelAimDrag();
     showHint('드래그로 시점을 돌려 보세요 · 다시 누르면 자르기');
   } else {
-    controls.target.copy(CAM_TARGET);
+    controls.target.copy(stageTarget());
     setView(state.view, { animate: true });
-    showHint(state.phase === 'plating' ? '조각을 저울 위로 올리세요' : '케이크를 그어 자르세요', 2600);
+    showHint(state.phase === 'plating' ? '조각을 저울로 끌어다 놓거나 탭해서 올리세요' : '케이크 위를 그어 자르세요', 2600);
   }
   updateViewBar();
 }
@@ -338,8 +379,14 @@ function clearStageObjects() {
   state.pieceIndexById = null;
   state.scalePlaced = 0;
   state.onScaleTotal = 0;
-  state.lcdWeight = -1;
-  state.lcdDrawn = null;
+  state.scaleTotals = [0, 0, 0];
+  state.scaleCounts = [0, 0, 0];
+  state.lcdWeight = [-1, -1, -1];
+  state.lcdDrawn = [null, null, null];
+  state.nextScale = 0;
+  state.hoverPan = -1;
+  state.panFlash = [0, 0, 0];
+  state.nextAfterLand = null;
   state.lastResult = null;
   state.knockTipped = 0; state.knockSlides = 0; state.lastKnock = null;
   state.bladePrev.valid = false;
@@ -347,12 +394,16 @@ function clearStageObjects() {
   pickCache = null;
   // 4. crumbs / particles
   crumbs.clear();
-  // 5. reset stage props (scale tween, knife pose)
+  // 5. reset stage props (all three scales: LCDs back to 0g, no highlight, no tween)
   scaleTween.active = false; scaleTween.t = 0;
-  scaleUnit.group.visible = false; scaleUnit.shadow.visible = false;
-  scaleUnit.group.scale.setScalar(1); scaleUnit.group.position.set(BOWL.x, BOWL.baseY, BOWL.z);
-  scaleUnit.drawLcd(0);
+  for (const u of scaleUnits) {
+    u.group.visible = false; u.shadow.visible = false;
+    u.group.scale.setScalar(1); u.group.position.set(u.pan.x, BOARD_TOP, u.pan.groupZ);
+    u.hl = 0; u.setHighlight(0);
+    u.drawLcd(0);
+  }
   hideLandChip();
+  hideNextChip();
   knife.group.visible = true;
   knife.group.rotation.set(0, 0, 0);
   // 6. old cake (its remaining pieces are still parented under cake.root)
@@ -375,10 +426,8 @@ function loadCake(index, opts = {}) {
   knife.group.visible = true;
   state.cakeIndex = ((index % CAKE_COUNT) + CAKE_COUNT) % CAKE_COUNT;
   const recipe = CAKES[state.cakeIndex];
-  // Mission: every fresh cake gets a random n (2..8). Retrying the same cake keeps its n.
-  if (!opts.keepTarget || !isValidTarget(state.targetN)) {
-    state.targetN = randomTargetN(Math.random, opts.keepTarget ? null : (isValidTarget(state.targetN) ? state.targetN : null));
-  }
+  // Mission: always balance the 3 digital scales (targetN = 3). `keepTarget` kept for API compat.
+  state.targetN = 3;
   const cake = createCake(recipe);
   cake.root.position.set(0, BOARD_TOP, 0);
   scene.add(cake.root);
@@ -426,13 +475,50 @@ function refreshWeights() {
   return info;
 }
 
-// Compact mission line: 「목표 N등분」 + live 「현재 M / N조각」
+// Compact mission line: 「목표 3개 저울 균형」 + live piece / placed counter
 function updateMission() {
-  const n = state.targetN || 4;
-  els.missionTarget.textContent = `목표 ${n}등분`;
-  const m = state.phase === 'plating' ? (state.scalePlaced || 0) : (state.cake ? state.cake.pieces.length : 1);
-  els.missionCount.textContent = `현재 ${m} / ${n}조각`;
-  els.missionCount.classList.toggle('done', m === n);
+  els.missionTarget.textContent = '목표 3개 저울 균형';
+  if (state.phase === 'plating') {
+    const m = state.scalePlaced || 0;
+    const n = state.totalPieces || (state.cake ? state.cake.pieces.length : 1);
+    els.missionCount.textContent = `올린 조각 ${m} / ${n}`;
+    els.missionCount.classList.toggle('done', n > 0 && m >= n);
+  } else {
+    const m = state.cake ? state.cake.pieces.length : 1;
+    els.missionCount.textContent = `현재 ${m}조각`;
+    els.missionCount.classList.toggle('done', m >= 3);
+  }
+}
+
+// ------------------------------------------------------------------ next-scale chip (tap placement)
+function hideNextChip() { if (els.nextChip) els.nextChip.hidden = true; }
+function updateNextChip({ flash = false } = {}) {
+  if (!els.nextChip) return;
+  els.nextChip.hidden = state.phase !== 'plating';
+  if (els.nextNo) els.nextNo.textContent = String(state.nextScale + 1);
+  if (els.nextDots) [...els.nextDots.children].forEach((d, i) => d.classList.toggle('on', i === state.nextScale));
+  if (flash) {
+    els.nextChip.classList.remove('bump'); void els.nextChip.offsetWidth; els.nextChip.classList.add('bump');
+    state.panFlash[state.nextScale] = 1;
+  }
+}
+// Lightest scale by live grams; ties resolve to the next scale in cyclic order after `afterIdx`.
+function pickLightestScale(afterIdx = -1) {
+  let best = 0, bestW = null, bestCyc = null;
+  for (let i = 0; i < PAN_COUNT; i++) {
+    const w = Math.round((state.scaleTotals[i] || 0) * 10) / 10;
+    const cyc = afterIdx < 0 ? i : (((i - afterIdx + PAN_COUNT) % PAN_COUNT) || PAN_COUNT);
+    if (bestW === null || w < bestW - 0.05 || (Math.abs(w - bestW) <= 0.05 && cyc < bestCyc)) {
+      best = i; bestW = w; bestCyc = cyc;
+    }
+  }
+  return best;
+}
+function setNextScale(i, { flash = true, fromTap = false } = {}) {
+  const idx = Math.max(0, Math.min(PAN_COUNT - 1, Number(i) || 0));
+  state.nextScale = idx;
+  updateNextChip({ flash });
+  if (fromTap) audio.tapWood(0.28);
 }
 
 let hintTimer = null;
@@ -459,36 +545,39 @@ function hideLandChip() {
 }
 function hideSummary() { els.sheet.classList.remove('show'); setTimeout(() => { if (!els.sheet.classList.contains('show')) els.sheet.hidden = true; }, 230); }
 
-// Accuracy result sheet — ONLY shown after the user taps 「다 올렸어요」.
+// Three-scale comparison result sheet — ONLY shown after the user taps 「다 올렸어요」.
 function showResult() {
   const acc = state.accuracy;
   if (!acc) return;
-  const pieces = state.pieceResults;
-  els.resultLabel.textContent = `목표 ${acc.targetN}등분 일치율`;
+  const ws = acc.scaleWeights;
+  els.resultLabel.textContent = '세 저울 일치율';
   els.resultPct.textContent = formatPct(acc.accuracyPct);
-  if (!acc.countMatch) {
-    els.resultMismatch.hidden = false;
-    els.resultMismatch.textContent = `목표 ${acc.targetN}조각 / 실제 ${acc.actualN}조각`;
-  } else {
-    els.resultMismatch.hidden = true; els.resultMismatch.textContent = '';
-  }
-  els.idealLabel.textContent = `이상적 무게 ${formatGrams(acc.idealWeight)}`;
-  const maxW = Math.max(acc.idealWeight * 1.25, ...pieces.map((p) => p.weight), 1);
+  const notes = [];
+  if (acc.emptyScales > 0) notes.push(`빈 저울 ${acc.emptyScales}개`);
+  const unplaced = Math.max(0, (state.totalPieces || 0) - (state.scalePlaced || 0));
+  if (unplaced > 0) notes.push(`남은 조각 ${unplaced}개`);
+  if (notes.length) { els.resultMismatch.hidden = false; els.resultMismatch.textContent = notes.join(' · '); }
+  else { els.resultMismatch.hidden = true; els.resultMismatch.textContent = ''; }
+  els.idealLabel.textContent = `이상적 무게 (${formatGrams(acc.idealWeight)})`;
+  const maxW = Math.max(acc.idealWeight * 1.28, ...ws, 1);
   const tgtPct = Math.max(0, Math.min(100, (acc.idealWeight / maxW) * 100));
   els.resultBars.innerHTML = '';
-  pieces.forEach((p, i) => {
+  for (let i = 0; i < PAN_COUNT; i++) {
+    const w = ws[i] || 0;
+    const cnt = state.scaleCounts[i] || 0;
     const row = document.createElement('div');
-    row.className = 'wt-row' + (p.weight > acc.idealWeight * 1.005 ? ' over' : '');
-    row.dataset.piece = String(i + 1);
-    row.dataset.grams = String(Math.round(p.weight));
-    const fillPct = Math.max(3, Math.min(100, (p.weight / maxW) * 100));
-    row.innerHTML = `<span class="wt-name">조각 ${i + 1}</span>` +
-      `<div class="wt-track"><div class="wt-fill" style="width:${fillPct.toFixed(1)}%"></div><div class="wt-target" style="left:${tgtPct.toFixed(1)}%"></div></div>` +
-      `<span class="wt-val">${formatGrams(p.weight)}</span>`;
+    row.className = 'wt-row' + (w > acc.idealWeight * 1.02 ? ' over' : '') + (w < 0.5 ? ' empty' : '');
+    row.dataset.scale = String(i + 1);
+    row.dataset.grams = String(Math.round(w));
+    row.dataset.pieces = String(cnt);
+    const fillPct = w > 0 ? Math.max(2.5, Math.min(100, (w / maxW) * 100)) : 0;
+    row.innerHTML = `<div class="wt-head"><span class="wt-name">저울 ${i + 1} · ${formatGrams(w)}</span><span class="wt-tag">${cnt}조각</span></div>` +
+      `<div class="wt-track"><div class="wt-fill" style="width:${fillPct.toFixed(1)}%"></div><div class="wt-target" style="left:${tgtPct.toFixed(1)}%"></div></div>`;
     els.resultBars.appendChild(row);
-  });
+  }
+  if (els.resultMaxDiff) els.resultMaxDiff.textContent = `최대 차이 ${formatGrams(acc.maxDiff)}`;
   const lr = state.lastResult || { spilled: 0, broken: 0 };
-  els.resultFoot.textContent = `총 ${formatGrams(acc.totalWeight)} · 넘침 ${lr.spilled}개 · 부서짐 ${lr.broken}개`;
+  els.resultFoot.textContent = `총 ${formatGrams(acc.totalWeight)} · 올린 조각 ${state.scalePlaced} / ${state.totalPieces} · 부서짐 ${lr.broken}개`;
   els.sheet.hidden = false;
   requestAnimationFrame(() => els.sheet.classList.add('show'));
 }
@@ -530,6 +619,8 @@ function pointOnCake(x, z) {
 }
 
 // 1:1 immediate aim update — the guide line, rim dots and the blade follow the pointer exactly.
+// v1.3.0: every drag is free — the cut line runs strictly through pStart (pointer-down on the
+// cake-top plane) and pEnd (current pointer on the same plane). No snapping through (0, 0).
 function updateAim(e, p) {
   if (!state.cake) return;
   drag.movedPx = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
@@ -539,18 +630,11 @@ function updateAim(e, p) {
     aimGuide.hideAim();
     return;
   }
-  let dir = null;
-  if (drag.mode === 'diameter') {
-    // started on the board / outside the cake: the cut is a diameter through the cake centre,
-    // rotated by the swipe gesture direction (stable & jitter-free in every camera preset)
-    dir = screenDirToGround(e.clientX - drag.startClientX, e.clientY - drag.startClientY, groundBasis());
-  } else {
-    // started on the cake: free-angle cut pivoting around that exact point
-    dir = anchoredDir(drag.anchorX, drag.anchorZ, p.x, p.z, 0.04) || drag.dir;
-  }
+  // direction from the actual starting point to the current pointer's plane hit
+  const dir = anchoredDir(drag.anchorX, drag.anchorZ, p.x, p.z, 0.04) || drag.dir;
   if (!dir) { drag.aim = null; aimGuide.hideAim(); return; }
   drag.dir = dir;
-  const aim = computeAim({ mode: drag.mode, anchor: [drag.anchorX, drag.anchorZ], dir, center: [0, 0], polygons: cakePolygons() });
+  const aim = computeAim({ mode: 'free', anchor: [drag.anchorX, drag.anchorZ], dir, center: [0, 0], polygons: cakePolygons() });
   drag.aim = aim.active ? aim : null;
   if (drag.aim) {
     state.knifeYaw = aim.yaw; // blade aligns with the cut line immediately (no sluggish smoothing)
@@ -602,8 +686,7 @@ function onPointerDown(e) {
     drag.sx = hit.x; drag.sz = hit.z; drag.lx = hit.x; drag.lz = hit.z; drag.cx = hit.x; drag.cz = hit.z;
     drag.knifeX = hit.x; drag.knifeZ = hit.z;
     drag.moved = 0; drag.crumbAcc = 0;
-    // start anywhere on the board: on the cake → free-angle pivot; outside → centre diameter
-    drag.mode = pointOnCake(hit.x, hit.z) ? 'free' : 'diameter';
+    drag.mode = 'free'; // v1.3.0: free cuts everywhere — the line passes through this exact point
     drag.anchorX = hit.x; drag.anchorZ = hit.z;
     drag.aim = null; drag.dir = null;
     drag.lastMoveT = 0;
@@ -723,37 +806,46 @@ canvas.addEventListener('pointercancel', onPointerUp);
 canvas.addEventListener('pointerleave', onPointerLeave);
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-// ------------------------------------------------------------------ plating stage
+// ------------------------------------------------------------------ plating stage (3 digital scales)
 function startPlating() {
   if (state.phase !== 'slicing' || !state.cake || state.cake.totalCuts < 1 || state.cutAnim) return;
   const cake = state.cake;
   state.phase = 'plating';
   drag.active = false; drag.aim = null;
   aimGuide.hideAim(); aimGuide.setCenter(false);
-  if (!state.rotateMode) setView(state.view, { animate: true }); // widen the frame for the scale stage
+  if (!state.rotateMode) setView(state.view, { animate: true }); // reframe on the three scales
   knife.group.visible = false;
   cakeShadow.visible = false;
   doily.visible = false;
   els.btnDone.disabled = true; els.btnDone.hidden = true;
   els.btnFinish.hidden = false;
   audio.transition(); audio.tapWood(0.5);
-  // 3D digital kitchen scale pops in on the board
-  scaleUnit.group.visible = true; scaleUnit.shadow.visible = true;
+  // the three 3D digital scales pop in side by side on the board
+  for (const u of scaleUnits) {
+    u.group.visible = true; u.shadow.visible = true;
+    u.group.scale.setScalar(1); u.group.position.set(u.pan.x, BOARD_TOP, u.pan.groupZ);
+    u.drawLcd(0);
+  }
   scaleTween.t = 0; scaleTween.active = true;
-  state.lcdWeight = -1; state.scalePlaced = 0; state.onScaleTotal = 0;
-  scaleUnit.drawLcd(0);
-  showHint('조각을 저울 위에 올려 보세요', 5200);
+  state.scaleTotals = [0, 0, 0]; state.scaleCounts = [0, 0, 0];
+  state.lcdWeight = [-1, -1, -1]; state.lcdDrawn = [null, null, null];
+  state.scalePlaced = 0; state.onScaleTotal = 0;
+  state.hoverPan = -1; state.panFlash = [0, 0, 0]; state.nextAfterLand = null;
+  state.nextScale = 0;
+  updateNextChip();
+  showHint('조각을 저울로 끌어 올리거나, 탭해서 올리세요', 5200);
 
-  // Equal-share accuracy snapshot: weights come from the real polygon areas (unaffected by tilt/slide)
+  // Piece weights come from the real polygon areas (unaffected by tilt/slide)
   const info = refreshWeights();
   const weights = info ? info.pieceWeights.slice() : [];
-  state.accuracy = computeAccuracy(weights, state.targetN);
   state.pieceResults = cake.pieces.map((p, i) => ({ id: p.id, index: i + 1, weight: weights[i] || 0 }));
   state.pieceIndexById = new Map(state.pieceResults.map((r) => [r.id, r.index]));
 
   const sim = new PlatingSim({
-    bowl: { x: BOWL.x, z: BOWL.z, innerR: BOWL.innerR, outerR: BOWL.outerR, rimTop: BOWL.rimTop, floorY: BOWL.floorY },
-    tableY: BOARD_TOP, gravity: 15, breakSpeed: 10.5, rimBreakFactor: 0.9, seed: 1000 + state.cakeIndex,
+    pans: PANS.map((p) => ({ x: p.x, z: p.z, innerR: p.innerR, outerR: p.outerR, rimTop: p.rimTop, floorY: p.floorY })),
+    board: { hw: BOARD.w / 2, hd: BOARD.d / 2 },
+    tableY: BOARD_TOP, marbleY: 0.0,
+    gravity: 15, breakSpeed: 10.5, rimBreakFactor: 0.9, seed: 1000 + state.cakeIndex,
   });
   state.sim = sim;
   const pieces = cake.pieces.slice();
@@ -761,26 +853,29 @@ function startPlating() {
   state.bodies = [];
   state.summaryShown = false; state.allRestTimer = 0;
   const stageRng = mulberry32(777 + state.cakeIndex);
-  // staging ring: clamp to the frame width of the (widened) weighing view, keep around the scale
-  const fr = computeFraming(state.view);
-  const frDist = fr.pos.distanceTo(fr.target);
-  const visHalfW = frDist * Math.tan((fr.fov * Math.PI / 180) / 2) * (window.innerWidth / Math.max(1, window.innerHeight));
-  const stageRx = Math.max(1.52, Math.min(1.95, visHalfW - 0.46));
-  const stageRz = Math.max(1.45, Math.min(1.88, stageRx * 0.98));
-  for (let i = 0; i < n; i++) {
-    const piece = pieces[i];
-    // start from the slice's current (possibly pushed / toppled) board position
+
+  // --- staging layout: pieces wait in a lane in front of the scales (marble table) or, once that
+  // lane is full, in a lane behind the scales on the board. They stay pickable until dropped
+  // onto one of the three pans.
+  const items = pieces.map((piece, i) => {
     const kx = piece.kx || 0, kz = piece.kz || 0;
     const absPoly = cake.pieceAbsPoly(piece).map((p) => [p[0] + piece.dx + kx, p[1] + piece.dz + kz]);
     const c = centroid(absPoly);
-    const body = sim.addBody({ poly: absPoly, h: cake.H, x: c[0], z: c[1], y: BOARD_TOP + 0.001, q: qYaw(piece.rotY), tag: piece.id });
+    const localPoly = absPoly.map((p) => [p[0] - c[0], p[1] - c[1]]);
+    const yaw = preferredYaw(localPoly, (stageRng() - 0.5) * 0.36);
+    const ext = polyExtents(localPoly, yaw);
+    return { i, piece, absPoly, c, yaw, ext, hw: Math.max(-ext.minX, ext.maxX), hf: ext.maxZ, hb: -ext.minZ };
+  });
+  const slots = computeStagingSlots(items);
+
+  for (let i = 0; i < n; i++) {
+    const item = items[i];
+    const piece = item.piece;
+    const body = sim.addBody({ poly: item.absPoly, h: cake.H, x: item.c[0], z: item.c[1], y: BOARD_TOP + 0.001, q: qYaw(piece.rotY), tag: piece.id });
     body.weightG = weights[i] || 0;
     body.isReal = true;
     body.landNotified = false;
-    // staging slot on an ellipse around the scale, sized to stay inside the visible frame
-    const ang = (i / n) * Math.PI * 2 + 0.35;
-    let sx = BOWL.x + Math.cos(ang) * stageRx, sz = BOWL.z + Math.sin(ang) * stageRz;
-    // holder (piece stands upright again when laid out around the scale)
+    // holder (piece stands upright again when laid out around the scales)
     const holder = new THREE.Group();
     holder.userData.bodyId = body.id;
     holder.userData.platingHolder = true;
@@ -792,7 +887,16 @@ function startPlating() {
     stage.add(holder);
     body.holder = holder;
     body.piece = piece;
-    body.staging = { fx: body.x, fz: body.z, fy: body.y, tx: sx, tz: sz, ty: BOARD_TOP + 0.001, t: -i * 0.018, dur: 0.42, q0: body.q, q1: qYaw(stageRng() * 6.28) };
+    const slot = slots[i];
+    const q1 = qYaw(slot.yaw);
+    const q0 = qNorm(body.q);
+    const dot = q1[3] * q0[3] + q1[0] * q0[0] + q1[1] * q0[1] + q1[2] * q0[2];
+    const glideDist = Math.hypot(slot.x - body.x, slot.z - body.z);
+    body.staging = {
+      fx: body.x, fz: body.z, fy: body.y, tx: slot.x, tz: slot.z, ty: slot.y,
+      t: -i * 0.03, dur: 0.5, q0: dot < 0 ? [-q0[0], -q0[1], -q0[2], -q0[3]] : q0, q1,
+      lift: Math.min(0.8, 0.12 + glideDist * 0.26),
+    };
     body.resting = true; body.held = false;
     state.bodies.push(body);
   }
@@ -804,24 +908,126 @@ function startPlating() {
 }
 const scaleTween = { active: false, t: 0 };
 
+// Direction of the piece's farthest vertex (its rim / arc side) relative to its centroid.
+// preferredYaw rotates the piece so that side points toward the back (-z): big slices then stand
+// narrow side by side and never crowd the neighbouring scales.
+function preferredYaw(localPoly, jitter = 0) {
+  let best = -1, bx = 0, bz = 0;
+  for (const p of localPoly) { const d = p[0] * p[0] + p[1] * p[1]; if (d > best) { best = d; bx = p[0]; bz = p[1]; } }
+  if (!(best > 1e-9)) return jitter;
+  return Math.atan2(bx, -bz) + jitter;
+}
+function polyExtents(localPoly, yaw) {
+  const cs = Math.cos(yaw), sn = Math.sin(yaw);
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const p of localPoly) {
+    const x = p[0] * cs + p[1] * sn, z = -p[0] * sn + p[1] * cs;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  return { minX, maxX, minZ, maxZ };
+}
+
+// Staging lanes: A = front marble lane, B = back board lane behind the scales,
+// C = a second front lane further out on the marble, D = second back lane on the marble.
+// Greedy fill in order; every lane is centred along X.
+function computeStagingSlots(items) {
+  const GAP = 0.07;
+  const scaleBackZ = PANS[0].z - PANS[0].bodyHD;
+  const lanes = [
+    { zone: 'front', anchorZ: BOARD.d / 2 + 0.05, maxW: 3.7, y: 0.001, items: [] },
+    { zone: 'front', after: 0, maxW: 3.7, y: 0.001, items: [] },
+    { zone: 'back', anchorZ: scaleBackZ - 0.08, maxW: 4.3, y: BOARD_TOP + 0.001, items: [] },
+    { zone: 'back', after: 2, maxW: 4.6, y: 0.001, items: [] },
+  ];
+  const order = items.slice().sort((a, b) => (b.hw * 2) - (a.hw * 2) || a.i - b.i);
+  for (const it of order) {
+    let placed = false;
+    for (const lane of lanes) {
+      const w = lane.items.reduce((s, x) => s + x.hw * 2, 0) + GAP * lane.items.length + it.hw * 2;
+      if (lane.items.length === 0 || w <= lane.maxW) { lane.items.push(it); it.lane = lane; placed = true; break; }
+    }
+    if (!placed) { lanes[lanes.length - 1].items.push(it); it.lane = lanes[lanes.length - 1]; }
+  }
+  const slots = new Array(items.length);
+  const laneEdge = new Map();
+  for (let li = 0; li < lanes.length; li++) {
+    const lane = lanes[li];
+    if (!lane.items.length) continue;
+    lane.items.sort((a, b) => a.i - b.i);
+    const totalW = lane.items.reduce((s, x) => s + x.hw * 2, 0) + GAP * (lane.items.length - 1);
+    let cursor = -totalW / 2;
+    let frontMost = -Infinity, backMost = Infinity;
+    for (const it of lane.items) {
+      const x = cursor + it.hw; cursor += it.hw * 2 + GAP;
+      let z;
+      if (lane.zone === 'front') {
+        const baseZ = lane.after != null ? laneEdge.get(lane.after) + 0.07 : lane.anchorZ;
+        z = baseZ + it.hb; // the slice's back edge clears the board / previous lane
+        frontMost = Math.max(frontMost, z + it.hf);
+      } else {
+        const baseZ = lane.after != null ? laneEdge.get(lane.after) - 0.07 : lane.anchorZ;
+        z = baseZ - it.hf; // the slice's front edge clears the scale backs / previous lane
+        backMost = Math.min(backMost, z - it.hb);
+      }
+      slots[it.i] = { x, z, y: lane.y, yaw: it.yaw };
+    }
+    laneEdge.set(li, lane.zone === 'front' ? frontMost : backMost);
+  }
+  return slots;
+}
+
 function collectBodyMeshes() {
   const list = [];
   for (const b of state.bodies) if (b.holder) b.holder.traverse((o) => { if (o.isMesh) { o.userData.bodyId = b.id; list.push(o); } });
   return list;
 }
 let pickCache = null;
+function pickPanAt(hit) {
+  let best = -1, bd = 1e9;
+  for (let i = 0; i < PAN_COUNT; i++) {
+    const p = PANS[i]; const d = Math.hypot(hit.x - p.x, hit.z - p.z);
+    if (d < p.innerR + 0.14 && d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
 function tryPlatingGrab(e) {
   if (!state.sim) return;
   setNdcFromEvent(e);
   if (!pickCache) pickCache = collectBodyMeshes();
   const hits = raycaster.intersectObjects(pickCache, false);
-  let body = null, hitPoint = null;
+  let body = null;
   for (const h of hits) {
     const id = h.object.userData.bodyId;
     const b = state.sim.bodies.find((x) => x.id === id);
-    if (b) { body = b; hitPoint = h.point; break; }
+    if (b && !b.removed && b.holder) { body = b; break; }
   }
-  if (!body) return;
+  if (!body) {
+    // forgiving fallback: a tap right on a slice's polygon seam / tip edge still picks that slice —
+    // find the slice whose footprint the finger's ground line passes over at slice height.
+    const ro = raycaster.ray.origin, rd = raycaster.ray.direction;
+    const hl = Math.hypot(rd.x, rd.z) || 1e-6;
+    const ux = rd.x / hl, uz = rd.z / hl;
+    let best = null, bd = 1e9;
+    for (const b of state.sim.bodies) {
+      if (b.removed || b.held || !b.holder) continue;
+      const t = (b.x - ro.x) * ux + (b.z - ro.z) * uz;
+      if (!(t > 0)) continue;
+      const dist = Math.abs((b.x - ro.x) * uz - (b.z - ro.z) * ux);
+      const yAt = ro.y + (rd.y / hl) * t;
+      if (yAt < b.y - 0.15 || yAt > b.y + (b.h || 1) + 0.4) continue;
+      const tol = Math.max(0.14, (b.rMax || 0.4) * 0.56);
+      if (dist < tol && dist < bd) { bd = dist; best = b; }
+    }
+    if (best) body = best;
+  }
+  if (!body) {
+    // nothing under the finger: tapping one of the pans chooses it for the next tap-drop
+    const hp = planeHit(PANS[0].floorY + 0.02);
+    const pi = pickPanAt(hp);
+    if (pi >= 0) setNextScale(pi, { fromTap: true });
+    return;
+  }
   // finish any pending tap-drop first so nothing is left hanging in the air
   if (state.autoDrop) {
     const a = state.autoDrop; state.autoDrop = null;
@@ -830,18 +1036,28 @@ function tryPlatingGrab(e) {
     state.sim.release(a.body);
     state.droppedAny = true;
   }
-  if (body.staging && body.staging.t < body.staging.dur) { body.staging.t = body.staging.dur; body.x = body.staging.tx; body.z = body.staging.tz; body.y = body.staging.ty; body.q = body.staging.q1; }
+  if (body.staging) {
+    const st = body.staging;
+    body.x = st.tx; body.z = st.tz; body.y = st.ty; body.q = st.q1;
+    body.staging = null; body.resting = true; body.vx = body.vy = body.vz = 0;
+  }
   state.sim.hold(body);
   state.grabbed = body;
   grab.px = e.clientX; grab.py = e.clientY; grab.moved = 0;
-  grab.offX = body.x - (planeHit(BOWL.rimTop + 0.86).x);
-  grab.offZ = body.z - (planeHit(BOWL.rimTop + 0.86).z);
-  let maxTop = BOWL.rimTop;
-  for (const x of state.sim.bodies) { if (x === body || x.removed || !x.holder || x.held) continue; if (Math.hypot(x.x - BOWL.x, x.z - BOWL.z) > BOWL.innerR + 0.05) continue; maxTop = Math.min(BOWL.rimTop + 1.4, Math.max(maxTop, x.y + x.h * x.squash)); }
-  grab.hoverY = Math.max(BOWL.rimTop + 0.8, maxTop + 0.5);
+  const gp = planeHit(PANS[0].floorY + 0.86);
+  grab.offX = body.x - gp.x;
+  grab.offZ = body.z - gp.z;
+  let maxTop = PANS[0].floorY;
+  for (const x of state.sim.bodies) {
+    if (x === body || x.removed || !x.holder || x.held) continue;
+    if (!PANS.some((p) => Math.hypot(x.x - p.x, x.z - p.z) < p.innerR + 0.05)) continue;
+    maxTop = Math.min(PANS[0].floorY + 1.4, Math.max(maxTop, x.y + x.h * x.squash));
+  }
+  grab.hoverY = Math.max(PANS[0].floorY + 0.8, maxTop + 0.5);
   grab.lastT = 0;
   body.y = Math.max(body.y, grab.hoverY - 0.15);
   state.autoDrop = null;
+  state.hoverPan = -1;
   if (state.summaryShown) { state.summaryShown = false; hideSummary(); }
   audio.tapWood(0.3);
 }
@@ -853,33 +1069,43 @@ function movePlatingGrab(e) {
   setNdcFromEvent(e);
   const p = planeHit(grab.hoverY);
   let tx = p.x + grab.offX, tz = p.z + grab.offZ;
-  // keep the carried piece within reach of the dish
-  const dr = Math.hypot(tx - BOWL.x, tz - BOWL.z);
-  if (dr > 3.0) { tx = BOWL.x + (tx - BOWL.x) * 3.0 / dr; tz = BOWL.z + (tz - BOWL.z) * 3.0 / dr; }
+  // keep the carried piece within reach of the scales
+  const dr = Math.hypot(tx, tz);
+  if (dr > 3.0) { tx = tx * 3.0 / dr; tz = tz * 3.0 / dr; }
   const now = performance.now();
   const dt = Math.max(1 / 120, Math.min(1 / 24, (now - (grab.lastT || now - 16)) / 1000));
   grab.lastT = now;
   const nx = b.x + (tx - b.x) * 0.6, nz = b.z + (tz - b.z) * 0.6;
   state.sim.moveHeld(b, nx, grab.hoverY, nz, dt);
+  // which pan is the carried piece hovering over? (subtle ring highlight)
+  let hp = -1, hd = 1e9;
+  for (let i = 0; i < PAN_COUNT; i++) {
+    const pan = PANS[i]; const d = Math.hypot(nx - pan.x, nz - pan.z);
+    if (d < pan.innerR + 0.46 && d < hd) { hd = d; hp = i; }
+  }
+  state.hoverPan = hp;
   // gentle turn while carried
-  b.q = qNorm(qMul(qYaw(0.8 * dt), b.q));
+  b.q = qNorm(qMul(qYaw(0.5 * dt), b.q));
 }
 function releasePlatingGrab(e) {
   const b = state.grabbed; if (!b) return;
   const sim = state.sim;
   state.grabbed = null;
   state.droppedAny = true;
+  state.hoverPan = -1;
   if (grab.moved < 8) {
-    // tap → gentle auto-drop onto the roomiest free spot on the pan (spreads pieces, no tower)
-    const spot = findDropSpot(b);
+    // tap → gentle auto-drop onto the pan shown in the next-scale chip (the lightest scale)
+    const panIdx = state.nextScale;
+    const pan = PANS[panIdx];
+    const spot = findDropSpot(b, panIdx);
     state.autoDrop = {
-      body: b, t: 0, dur: 0.32,
+      body: b, pan: panIdx, t: 0, dur: 0.34,
       fx: b.x, fy: b.y, fz: b.z,
-      tx: spot.tx, tz: spot.tz, ty: Math.max(BOWL.rimTop + 0.36, spot.ty + 0.34),
+      tx: spot.tx, tz: spot.tz, ty: Math.max(pan.floorY + 0.3, spot.ty + 0.3),
       qFrom: b.q, qTo: spot.q,
     };
   } else {
-    // gentle hand-throw: keep only a soft sideways drift
+    // free hand-drop where the finger let go (on the pan highlighted while dragging)
     const sp = Math.hypot(b.vx, b.vz);
     if (sp > 1.6) { b.vx *= 1.6 / sp; b.vz *= 1.6 / sp; }
     if (b.vy > 0.5) b.vy = 0.5;
@@ -888,12 +1114,15 @@ function releasePlatingGrab(e) {
   }
 }
 
-// Choose the calmest free landing spot on the scale pan for a tap-dropped piece: prefer the
-// lowest pile layer, spread around the pan (avoids stacking every slice into one tall tower).
-function findDropSpot(b) {
-  const sim = state.sim; if (!sim) return { tx: BOWL.x, tz: BOWL.z, ty: BOWL.floorY, q: qYaw(0) };
-  const margin = 0.08 + (b.rMax || 0.5) * 0.42;
-  const R = Math.max(0.12, BOWL.innerR - margin);
+// Choose the calmest free landing spot on one pan for a tap-dropped piece: prefer the lowest
+// pile layer, spread around the pan, and always turn the rim side toward the back.
+function findDropSpot(b, panIdx) {
+  const sim = state.sim;
+  const pan = PANS[panIdx];
+  const baseYaw = preferredYaw(b.poly, 0);
+  if (!sim) return { tx: pan.x, tz: pan.z, ty: pan.floorY, q: qYaw(baseYaw) };
+  const margin = 0.05 + (b.rMax || 0.5) * 0.40;
+  const R = Math.max(0.03, pan.innerR - margin);
   const savedX = b.x, savedZ = b.z, savedQ = b.q;
   let best = null;
   const rings = [0, 0.55, 1.0];
@@ -902,13 +1131,13 @@ function findDropSpot(b) {
     const cnt = ri === 0 ? 1 : 8;
     for (let k = 0; k < cnt; k++) {
       const a = (k / cnt) * Math.PI * 2 + ri * 0.39 + (b.id || 1) * 1.31;
-      const tx = BOWL.x + Math.cos(a) * rad, tz = BOWL.z + Math.sin(a) * rad;
-      const tq = qYaw(a + 0.7);
+      const tx = pan.x + Math.cos(a) * rad, tz = pan.z + Math.sin(a) * rad;
+      const tq = qYaw(baseYaw + (ri === 0 ? 0 : Math.cos(a) * 0.22));
       b.x = tx; b.z = tz; b.q = tq;
-      let top = BOWL.floorY;
+      let top = pan.floorY;
       for (const o of sim.bodies) {
         if (o === b || o.removed || o.held) continue;
-        if (Math.abs(o.x - tx) > 2.2 || Math.abs(o.z - tz) > 2.2) continue;
+        if (Math.hypot(o.x - pan.x, o.z - pan.z) > pan.outerR + 0.45) continue;
         if (sim.overlapRatio(b, o) >= 0.14) top = Math.max(top, o.y + o.h * o.squash);
       }
       const score = top * 10 + rad * 0.06;
@@ -916,7 +1145,34 @@ function findDropSpot(b) {
     }
   }
   b.x = savedX; b.z = savedZ; b.q = savedQ;
-  return best || { tx: BOWL.x, tz: BOWL.z, ty: BOWL.floorY, q: qYaw(0) };
+  return best || { tx: pan.x, tz: pan.z, ty: pan.floorY, q: qYaw(baseYaw) };
+}
+
+// Live readout for the three pans: total grams + distinct piece count each, and how many
+// distinct pieces have been placed on any pan. Updates the mission counter when that changes.
+function measureScales() {
+  const sim = state.sim;
+  if (!sim) return;
+  const totals = new Array(PAN_COUNT).fill(0);
+  const tags = Array.from({ length: PAN_COUNT }, () => new Set());
+  const allIds = new Set();
+  for (const b of sim.bodies) {
+    if (b.removed || b.held) continue;
+    for (let i = 0; i < PAN_COUNT; i++) {
+      const p = PANS[i];
+      const d = Math.hypot(b.x - p.x, b.z - p.z);
+      if (d <= p.innerR + 0.02 && b.y >= p.floorY - 0.04 && b.y <= p.floorY + 0.9) {
+        totals[i] += Number.isFinite(b.weightG) ? b.weightG : 0;
+        tags[i].add(b.tag != null ? b.tag : 'b' + b.id);
+        if (b.tag != null) allIds.add(b.tag);
+        break;
+      }
+    }
+  }
+  state.scaleTotals = totals;
+  state.scaleCounts = tags.map((s) => s.size);
+  state.onScaleTotal = totals.reduce((a, v) => a + v, 0);
+  if (state.scalePlaced !== allIds.size) { state.scalePlaced = allIds.size; updateMission(); }
 }
 
 function ensureFractureHolders() {
@@ -992,12 +1248,13 @@ let lastStats = null;
 function finishPlating() {
   if (state.phase !== 'plating' || !state.sim) return;
   const sim = state.sim;
+  measureScales(); // make sure the three pan totals are exact for this moment
   const sum = sim.summary();
   lastStats = { pieces: state.totalPieces, spilled: sum.spilled, broken: sim.stats.broken };
   state.lastResult = lastStats;
-  if (!state.accuracy) {
-    state.accuracy = computeAccuracy(state.pieceResults.map((p) => p.weight), state.targetN);
-  }
+  const totalW = state.weightInfo ? state.weightInfo.totalWeight : 0;
+  state.accuracy = computeThreeScaleResult(state.scaleTotals, totalW);
+  state.accuracy.actualN = state.scalePlaced;
   if (!state.finishedRecorded) { state.finishedRecorded = true; recordFinish(); }
   state.summaryShown = true;
   els.btnFinish.hidden = true;
@@ -1009,7 +1266,7 @@ function nextCake() {
   hideSummary();
   loadCake(state.cakeIndex + 1);
 }
-// Retry the SAME cake with the SAME target n — beat your own equal-share score.
+// Retry the SAME cake — cut again and re-balance the three scales.
 function retryCake() {
   hideSummary();
   loadCake(state.cakeIndex, { keepTarget: true });
@@ -1115,18 +1372,34 @@ function tick() {
     state.cake.update(dt);
   }
 
-  // ---- plating update
+  // ---- plating update (three digital scales)
   if (state.phase === 'plating' && state.sim) {
     const sim = state.sim;
     if (scaleTween.active) {
-      scaleTween.t += dt / 0.34;
-      const p = Math.min(1, scaleTween.t);
-      const e = 1 - Math.pow(1 - p, 3);
-      scaleUnit.group.scale.setScalar(0.78 + 0.22 * e);
-      scaleUnit.group.position.y = BOWL.baseY + 0.32 * (1 - e);
-      if (p >= 1) { scaleTween.active = false; scaleUnit.group.scale.setScalar(1); scaleUnit.group.position.y = BOWL.baseY; }
+      scaleTween.t += dt / 0.42;
+      let done = true;
+      for (let i = 0; i < scaleUnits.length; i++) {
+        const u = scaleUnits[i];
+        const p = Math.max(0, Math.min(1, scaleTween.t - i * 0.07));
+        const e = 1 - Math.pow(1 - p, 3);
+        u.group.scale.setScalar(0.8 + 0.2 * e);
+        u.group.position.y = BOARD_TOP + 0.3 * (1 - e);
+        if (p < 1) done = false;
+      }
+      if (done) {
+        scaleTween.active = false;
+        for (const u of scaleUnits) { u.group.scale.setScalar(1); u.group.position.y = BOARD_TOP; }
+      }
     }
-    // auto-drop tween (tap-to-drop)
+    // highlight rings: the pan hovered while dragging, or the freshly picked next-tap pan
+    for (let i = 0; i < scaleUnits.length; i++) {
+      const u = scaleUnits[i];
+      if (state.panFlash[i] > 0) state.panFlash[i] = Math.max(0, state.panFlash[i] - dt * 2.0);
+      const target = i === state.hoverPan ? 1 : Math.min(1, state.panFlash[i]);
+      u.hl += (target - u.hl) * Math.min(1, dt * 16);
+      u.setHighlight(u.hl);
+    }
+    // auto-drop tween (tap-to-drop onto the next scale)
     if (state.autoDrop) {
       const a = state.autoDrop;
       a.t += dt / a.dur;
@@ -1137,11 +1410,12 @@ function tick() {
       if (a.qFrom && a.qTo) a.body.q = qSlerp(a.qFrom, a.qTo, e);
       if (p >= 1) {
         a.body.vx = 0; a.body.vz = 0; a.body.vy = -1.2;
+        state.nextAfterLand = a.pan;
         sim.release(a.body);
         state.autoDrop = null;
       }
     }
-    // staging tween for freshly laid out pieces
+    // staging tween for freshly laid out pieces (front marble lane / back board lane)
     for (const b of sim.bodies) {
       if (!b.staging) continue;
       b.staging.t += dt;
@@ -1151,8 +1425,9 @@ function tick() {
       b.x = b.staging.fx + (b.staging.tx - b.staging.fx) * e;
       b.z = b.staging.fz + (b.staging.tz - b.staging.fz) * e;
       // little hop while sliding
-      b.y = b.staging.fy + (b.staging.ty - b.staging.fy) * e + Math.sin(p * Math.PI) * 0.12;
+      b.y = b.staging.fy + (b.staging.ty - b.staging.fy) * e + Math.sin(p * Math.PI) * (b.staging.lift ?? 0.12);
       b.q = qSlerp(b.staging.q0, b.staging.q1, e);
+      b.vx = 0; b.vy = 0; b.vz = 0;
       if (p >= 1) { b.x = b.staging.tx; b.z = b.staging.tz; b.y = b.staging.ty; b.q = b.staging.q1; b.staging = null; b.resting = true; b.vx = b.vy = b.vz = 0; }
     }
     const ev = sim.step(dt);
@@ -1162,14 +1437,19 @@ function tick() {
         if (e.surface === 'rim') { audio.clink(0.7 + s * 0.4); audio.dropCake(0.4 + s * 0.4); }
         else if (e.surface === 'bowl') { audio.dropCake(0.7 + s * 0.5); if (e.speed > 1.6) audio.clink(0.3); }
         else audio.dropCake(0.35 + s * 0.4);
-        // first landing on the scale pan → quiet live readout chip 「조각 #2 · 152g」 (never a popup)
+        // first landing on one of the pans → live chip 「조각 3 · 152g · 저울 2」, re-pick the next pan
         const lb = e.body;
         if (lb && lb.isReal && !lb.landNotified && lb.tag != null) {
-          const ld = Math.hypot(lb.x - BOWL.x, lb.z - BOWL.z);
-          if (ld < BOWL.innerR && lb.y < BOWL.floorY + 0.9) {
+          let panIdx = -1;
+          for (let i = 0; i < PAN_COUNT; i++) {
+            const p = PANS[i];
+            if (Math.hypot(lb.x - p.x, lb.z - p.z) < p.innerR && lb.y < p.floorY + 0.9) { panIdx = i; break; }
+          }
+          if (panIdx >= 0) {
             lb.landNotified = true;
             const idx = state.pieceIndexById ? state.pieceIndexById.get(lb.tag) : null;
-            if (idx) showLandChip(`조각 ${idx} · ${formatGrams(lb.weightG)}`);
+            if (idx) showLandChip(`조각 ${idx} · ${formatGrams(lb.weightG)} · 저울 ${panIdx + 1}`);
+            state.nextAfterLand = panIdx;
           }
         }
         if (e.speed > 1.1) {
@@ -1199,23 +1479,18 @@ function tick() {
     dropRemovedBodies();
     syncBodies();
 
-    // live digital scale readout: total grams + placed piece count
-    {
-      let total = 0; const ids = new Set();
-      for (const b of sim.bodies) {
-        if (b.removed || b.held) continue;
-        const d = Math.hypot(b.x - BOWL.x, b.z - BOWL.z);
-        if (d > BOWL.innerR + 0.02) continue;
-        if (b.y < BOWL.floorY - 0.04 || b.y > BOWL.floorY + 0.9) continue;
-        total += b.weightG || 0;
-        if (b.tag != null) ids.add(b.tag);
-      }
-      state.onScaleTotal = total;
-      if (ids.size !== state.scalePlaced) { state.scalePlaced = ids.size; updateMission(); }
-      if (state.lcdWeight < 0 || Math.abs(total - state.lcdWeight) >= 0.5) {
-        state.lcdWeight = total;
-        state.lcdDrawn = Math.round(total);
-        scaleUnit.drawLcd(total);
+    // live three-scale readouts: grams + piece counts per pan, LCD refreshed on change (≥0.5 g)
+    measureScales();
+    if (state.nextAfterLand != null) {
+      const landed = state.nextAfterLand; state.nextAfterLand = null;
+      setNextScale(pickLightestScale(landed), { flash: true });
+    }
+    for (let i = 0; i < PAN_COUNT; i++) {
+      const tot = state.scaleTotals[i];
+      if (state.lcdWeight[i] < 0 || Math.abs(tot - state.lcdWeight[i]) >= 0.5) {
+        state.lcdWeight[i] = tot;
+        state.lcdDrawn[i] = Math.round(tot);
+        scaleUnits[i].drawLcd(tot);
       }
     }
 
@@ -1257,7 +1532,7 @@ window.__CAKE__ = {
       cakeIndex: state.cakeIndex,
     }),
     diag: () => ({ frames: state.frameCount, contextLost: state.contextLost, contextRestored: state.contextRestored, programs: renderer.info.programs ? renderer.info.programs.length : -1, geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, bodies: state.bodies.length, crumbs: crumbs.items.length }),
-    getBodies: () => state.sim ? state.sim.bodies.map((b) => ({ id: b.id, x: b.x, y: b.y, z: b.z, resting: b.resting, held: b.held, squash: b.squash, squashRest: b.squashRest, area: b.area, holder: !!b.holder, staging: !!b.staging, sp: Math.hypot(b.vx, b.vy, b.vz), nps: !!b.noPileSupport })) : [],
+    getBodies: () => state.sim ? state.sim.bodies.map((b) => ({ id: b.id, tag: b.tag, weightG: b.weightG || 0, x: b.x, y: b.y, z: b.z, resting: b.resting, held: b.held, squash: b.squash, squashRest: b.squashRest, area: b.area, holder: !!b.holder, staging: !!b.staging, sp: Math.hypot(b.vx, b.vy, b.vz), nps: !!b.noPileSupport })) : [],
     getPieces: () => state.cake ? state.cake.pieces.map((p) => ({ id: p.id, cx: p.cx + p.dx + (p.kx || 0), cz: p.cz + p.dz + (p.kz || 0), area: p.area, n: p.poly.length, decor: p.decor.length, weightG: p.weightG || 0, kx: p.kx || 0, kz: p.kz || 0, kvx: p.kvx || 0, kvz: p.kvz || 0, tilt: p.tilt || 0, tiltLift: p.tiltLift || 0, tipped: !!p.tipped })) : [],
     getAim: () => {
       const a = drag.aim;
@@ -1265,6 +1540,7 @@ window.__CAKE__ = {
         dragging: drag.active, mode: drag.mode, movedPx: drag.movedPx,
         active: !!(a && a.active), ux: a ? a.ux : 0, uz: a ? a.uz : 0, yaw: a ? a.yaw : null,
         px: a ? a.px : null, pz: a ? a.pz : null,
+        anchor: a && a.anchor ? a.anchor.slice() : null,
         entry: a && a.entry ? a.entry.slice() : null, exit: a && a.exit ? a.exit.slice() : null,
         chordLen: a && a.chord ? a.chord.len : 0,
         knifeYaw: state.knifeYaw, guideVisible: aimGuide.group.visible, centerDotVisible: aimGuide.centerGroup.visible,
@@ -1283,13 +1559,20 @@ window.__CAKE__ = {
       count: state.phase === 'plating' ? state.scalePlaced : (state.cake ? state.cake.pieces.length : 0),
     }),
     getScale: () => ({
-      total: state.onScaleTotal, lcdDrawn: state.lcdDrawn, placed: state.scalePlaced,
-      onScalePieces: state.pieceIndexById ? [...state.pieceIndexById.keys()].filter((id) => state.sim && state.sim.bodies.some((b) => b.tag === id && !b.removed && !b.held && Math.hypot(b.x - BOWL.x, b.z - BOWL.z) <= BOWL.innerR + 0.02 && b.y >= BOWL.floorY - 0.04 && b.y <= BOWL.floorY + 0.9)).length : 0,
+      totals: state.scaleTotals.slice(),
+      counts: state.scaleCounts.slice(),
+      lcdDrawn: state.lcdDrawn.slice(),
+      total: state.onScaleTotal, placed: state.scalePlaced, totalPieces: state.totalPieces,
+      nextScale: state.nextScale, hoverPan: state.hoverPan,
+      scaleVisible: scaleUnits.every((u) => u.group.visible),
+      scalesVisible: scaleUnits.map((u) => u.group.visible),
+      scalePos: PANS.map((p) => ({ x: p.x, z: p.z, innerR: p.innerR, outerR: p.outerR, floorY: p.floorY })),
       weightInfo: state.weightInfo ? { totalWeight: state.weightInfo.totalWeight, pieceWeights: state.weightInfo.pieceWeights.slice(), idealWeight: state.weightInfo.idealWeight } : null,
       pieceResults: state.pieceResults.map((p) => ({ ...p })),
       accuracy: state.accuracy ? { ...state.accuracy } : null,
+      liveResult: state.weightInfo ? computeThreeScaleResult(state.scaleTotals, state.weightInfo.totalWeight) : null,
       lastChip: state.lastLandChip,
-      scaleVisible: scaleUnit.group.visible,
+      nextChip: els.nextChip ? { hidden: els.nextChip.hidden, text: els.nextChip.textContent.replace(/\s+/g, ' ').trim() } : null,
     }),
     getKnock: () => ({ tipped: state.knockTipped || 0, slides: state.knockSlides || 0, last: state.lastKnock || null, calls: state.swipeCalls || 0 }),
     // v1.2.1: knife knock is disabled — the test helper never moves a slice any more.
@@ -1302,12 +1585,32 @@ window.__CAKE__ = {
     dbgProject: (x, y, z) => { const v = new THREE.Vector3(x, y, z).project(camera); const r = canvas.getBoundingClientRect(); return { ndc: [v.x, v.y, v.z], rect: [r.left, r.top, r.width, r.height], inner: [window.innerWidth, window.innerHeight], mwi: Array.from(camera.matrixWorldInverse.elements), mw: Array.from(camera.matrixWorld.elements) }; },
     cameraInfo: () => ({ pos: camera.position.toArray(), rot: camera.rotation.toArray(), fov: camera.fov, aspect: camera.aspect, zoom: camera.zoom, near: camera.near, far: camera.far, target: controls.target.toArray(), el: [camera.matrixWorld.elements[12], camera.matrixWorld.elements[13], camera.matrixWorld.elements[14]] }),
     stats: () => { const s = state.sim ? state.sim.summary() : null; return { phase: state.phase, pieces: state.cutPiecesCount, totalPieces: state.totalPieces, ...(s || {}) }; },
-    dropAt: (bodyId, x, z, height) => {
+    dropAt: (bodyId, x, z, height = 0.5) => {
       // teleport-hold & drop for tests
       const sim = state.sim; const b = sim.bodies.find((q) => q.id === bodyId); if (!b) return false;
-      sim.hold(b); b.x = x; b.z = z; b.y = BOWL.rimTop + height; b.q = qYaw(0); sim.moveHeld(b, x, BOWL.rimTop + height, z, 1);
+      sim.hold(b); b.staging = null; b.x = x; b.z = z; b.y = PANS[0].floorY + height; b.q = qYaw(0);
+      sim.moveHeld(b, x, b.y, z, 1); b.vx = 0; b.vy = 0; b.vz = 0;
       sim.release(b); state.droppedAny = true; return true;
     },
+    dropOnScale: (bodyId, panIdx, dx = 0, dz = 0, height = 0.45, yawJitter = 0) => {
+      // teleport a piece above one specific pan and release it (physics still lands it)
+      const sim = state.sim; const b = sim.bodies.find((q) => q.id === bodyId); if (!b) return false;
+      const pan = PANS[panIdx]; if (!pan) return false;
+      sim.hold(b); b.staging = null;
+      b.x = pan.x + dx; b.z = pan.z + dz; b.y = pan.floorY + height;
+      b.q = qYaw(preferredYaw(b.poly, yawJitter));
+      sim.moveHeld(b, b.x, b.y, b.z, 1); b.vx = 0; b.vy = 0; b.vz = 0;
+      sim.release(b); state.droppedAny = true; return true;
+    },
+    setNextScale: (i) => { setNextScale(i, { flash: true }); return state.nextScale; },
+    getGrab: () => ({ active: !!state.grabbed, hoverY: grab.hoverY, offX: grab.offX, offZ: grab.offZ, moved: grab.moved, hoverPan: state.hoverPan }),
+    pickDebug: (clientX, clientY) => {
+      setNdcFromEvent({ clientX, clientY });
+      const list = pickCache || collectBodyMeshes();
+      const hits = raycaster.intersectObjects(list, false);
+      return { cache: list.length, meshes: collectBodyMeshes().length, hits: hits.slice(0, 5).map((h) => ({ id: h.object.userData.bodyId, d: +h.distance.toFixed(2), pt: [+h.point.x.toFixed(2), +h.point.y.toFixed(2), +h.point.z.toFixed(2)] })) };
+    },
+    getStaging: () => state.sim ? state.sim.bodies.filter((b) => b.staging === null || b.staging === undefined).map((b) => ({ id: b.id, tag: b.tag, weightG: b.weightG, x: b.x, y: b.y, z: b.z, resting: b.resting, held: b.held, isReal: !!b.isReal })) : [],
   },
 };
 

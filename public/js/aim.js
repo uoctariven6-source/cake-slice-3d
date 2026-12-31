@@ -1,10 +1,11 @@
 // Pure aiming math for free-angle knife cuts (no THREE / no DOM).
 //
-// The cut line is always an infinite line laid on the cake-top plane:
-//   • diameter mode — the drag started on the board / outside the cake: the line passes through
-//     the cake centre in the direction of the drag gesture (perfect for n-equal splits).
-//   • free mode     — the drag started on the cake: the line pivots around that exact start point
-//     (off-centre, organic cuts).
+// v1.3.0 — fully free aiming: EVERY drag (whether it starts on the cake OR on the board outside
+// it) places the cut line strictly through the two actual dragged points
+//   pStart (pointer-down on the cake-top plane) → pEnd (current pointer on the same plane),
+// extended as an infinite line to the cake rim so the preview covers the whole cake.
+// There is NO automatic snapping to a diameter through the cake centre (0,0) any more — the
+// centre dot on the cake top stays only as a visual reference the player may aim through by eye.
 // The guide line / rim dots show the full chord across every cake piece, so the cut is visible
 // even while a thumb covers the start point.
 
@@ -63,17 +64,20 @@ export function lineChord(polygons, px, pz, ux, uz) {
   };
 }
 
-// Full aim solution for one pointer position. `center` is the cake centre [0,0].
-export function computeAim({ mode = 'diameter', anchor = [0, 0], dir = null, center = [0, 0], polygons = [] }) {
+// Full aim solution for one pointer position.
+// The line always passes through `anchor` (the actual pointer-down point on the cake-top plane)
+// in direction `dir` (anchor → current pointer). `mode` is kept only as an informational label;
+// it never snaps the line to the cake centre.
+export function computeAim({ mode = 'free', anchor = null, dir = null, center = [0, 0], polygons = [] }) {
+  const ax = anchor && Number.isFinite(anchor[0]) ? anchor[0] : center[0];
+  const az = anchor && Number.isFinite(anchor[1]) ? anchor[1] : center[1];
   if (!dir || !Number.isFinite(dir.x) || !Number.isFinite(dir.z)) {
-    return { active: false, mode, ux: 0, uz: 0, px: center[0], pz: center[1], yaw: 0, chord: null, hits: false, entry: null, exit: null };
+    return { active: false, mode, ux: 0, uz: 0, px: ax, pz: az, anchor: [ax, az], yaw: 0, chord: null, hits: false, entry: null, exit: null };
   }
   const ux = dir.x, uz = dir.z;
-  const px = mode === 'diameter' ? center[0] : anchor[0];
-  const pz = mode === 'diameter' ? center[1] : anchor[1];
-  const chord = lineChord(polygons, px, pz, ux, uz);
+  const chord = lineChord(polygons, ax, az, ux, uz);
   return {
-    active: true, mode, ux, uz, px, pz,
+    active: true, mode, ux, uz, px: ax, pz: az, anchor: [ax, az],
     yaw: Math.atan2(-uz, ux),   // knife blade local +X follows the cut direction
     chord, hits: !!chord,
     entry: chord ? chord.entry : null,

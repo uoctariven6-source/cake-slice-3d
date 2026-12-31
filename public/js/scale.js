@@ -152,6 +152,68 @@ function countPenaltyFor(actualN, target) {
   return Math.max(0.4, 1 - COUNT_PENALTY_PER * Math.abs(actualN - target));
 }
 
+// ---------------------------------------------------------------------------
+// v1.3.0 — three side-by-side digital scales: weight-comparison accuracy.
+// Compares the three scale totals [w1, w2, w3] against the ideal share totalWeight / 3.
+//   rms = sqrt(mean(((w_i - ideal) / ideal)^2)) over the 3 scales
+//   pct = 100 * exp(-K * rms)
+// Equal three scales → 100.0; slightly off → high 90s; everything on one scale → low %.
+export const THREE_SCALE_COUNT = 3;
+export const THREE_SCALE_K = 1.25;
+
+export function computeThreeScaleResult(scaleWeights, totalWeight) {
+  const raw = Array.isArray(scaleWeights) ? scaleWeights.slice(0, THREE_SCALE_COUNT) : [];
+  while (raw.length < THREE_SCALE_COUNT) raw.push(0);
+  const weights = raw.map((v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  });
+  const placedSum = weights.reduce((s, v) => s + v, 0);
+  let total = Number(totalWeight);
+  if (!Number.isFinite(total) || total <= 0) total = placedSum;
+  const maxWeight = Math.max(...weights);
+  const minWeight = Math.min(...weights);
+  const maxDiff = maxWeight - minWeight;
+  const emptyScales = weights.filter((w) => w < 0.5).length;
+  if (!(total > 0)) {
+    return {
+      accuracyPct: 0, idealWeight: 0, totalWeight: 0, scaleWeights: weights,
+      maxDiff: 0, minWeight: 0, maxWeight: 0, emptyScales: THREE_SCALE_COUNT,
+      targetN: THREE_SCALE_COUNT, rms: 1, placedWeight: 0, unplacedWeight: 0,
+    };
+  }
+  const ideal = total / THREE_SCALE_COUNT;
+  if (!(placedSum > 0)) {
+    // nothing on any scale yet → 0%
+    return {
+      accuracyPct: 0, idealWeight: ideal, totalWeight: total, scaleWeights: weights,
+      maxDiff, minWeight, maxWeight, emptyScales, targetN: THREE_SCALE_COUNT, rms: 1,
+      placedWeight: 0, unplacedWeight: total,
+    };
+  }
+  let sq = 0;
+  for (const w of weights) { const d = (w - ideal) / ideal; sq += d * d; }
+  const rms = Math.sqrt(sq / THREE_SCALE_COUNT);
+  let pct;
+  if (rms < 1e-9) pct = 100;
+  else pct = 100 * Math.exp(-THREE_SCALE_K * rms);
+  pct = clamp(pct, 0, 100);
+  return {
+    accuracyPct: Math.round(pct * 10) / 10,
+    idealWeight: ideal,
+    totalWeight: total,
+    scaleWeights: weights,
+    maxDiff,
+    minWeight,
+    maxWeight,
+    emptyScales,
+    targetN: THREE_SCALE_COUNT,
+    rms,
+    placedWeight: placedSum,
+    unplacedWeight: Math.max(0, total - placedSum),
+  };
+}
+
 export function formatGrams(w) {
   const n = Number(w);
   return `${Math.round(Number.isFinite(n) && n > 0 ? n : 0)}g`;
